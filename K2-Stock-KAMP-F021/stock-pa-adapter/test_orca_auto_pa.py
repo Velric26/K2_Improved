@@ -584,8 +584,6 @@ class HelperTest(unittest.TestCase):
                                   "standalone_pa_uses_wall_flows": True,
                                   "standalone_pa_outer_wall_only": True,
                                       "adaptive_pa": True,
-                                      "printed_adaptive_pa": True,
-                                      "adaptive_pa_profile_preheat": True,
                                       "profile_temperature_range": True,
                                       "max_flow_then_adaptive_pa": True, "real_feature_loops": True,
                                       "chute_adaptive_pa": True,

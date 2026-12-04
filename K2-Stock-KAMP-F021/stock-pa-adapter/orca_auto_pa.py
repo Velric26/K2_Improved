@@ -16,10 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from adaptive_pa_motion import PRINT_CAPABILITY as WALL_CAPABILITY, PRINT_COMMAND as WALL_COMMAND
-from run_adaptive_pa import END_RESTORE, chamber_target, grid as wall_grid, measure as measure_walls, print_settings
-from run_adaptive_pa import retraction, validate_coupon
-from run_chute_adaptive_pa import measure as measure_chute
+from run_chute_adaptive_pa import grid as loop_grid, measure as measure_chute, retraction
 from run_direct_pa_refinement import measure as measure_direct, rank as rank_direct
 from run_max_flow import COMMAND as CURRENT_FLOW_COMMAND, HOST_LIMITS, MIN_FLOW, SLOT_SUPPORT, MaxFlowRun, probe_ceiling
 from materials import CFS_MATERIALS, MATERIAL_TYPES
@@ -39,7 +36,7 @@ def pa_peak_limit(slot, material, temperature, nozzle_mm):
     return probe_ceiling(slot, material, nozzle_mm)
 
 
-def unverified_cleanup(sweep, failure, bed_heated):
+def unverified_cleanup(sweep, failure):
     """Return the printer state if idle; otherwise stop the run, keeping the original error and cutting heaters when safe."""
     try:
         state = sweep.status()
@@ -52,7 +49,7 @@ def unverified_cleanup(sweep, failure, bed_heated):
     heaters_off = False
     if state["print_stats"]["state"] != "printing":
         try:
-            sweep.send("M104 S0", *(("M140 S0",) if bed_heated else ()))
+            sweep.send("M104 S0")
             heaters_off = True
         except Exception:
             pass
@@ -73,32 +70,8 @@ def retract_before_cooling(sweep, state, length, speed):
         pass  # The heaters must still switch off below, whatever happens here.
 
 
-TOWER_PARK_LIFT_MM = 20.
-# Rear centre of the plate, 90 mm behind the tower. The purge position (Y291.5) is outside the toolhead's
-# normal Y limit of 262 once the printer is not in its purge state, so Klipper rejects a move there.
-TOWER_PARK_XY = (130., 250.)
-
-
-def park_away_from_tower(sweep, state):
-    """Lift above the printed tower and move to the rear purge position, leaving the tower in place."""
-    head = state["toolhead"]
-    if not sweep.idle(state) or head["homed_axes"] != "xyz":
-        return
-    movement = sweep.read("/printer/objects/query?gcode_move=position,gcode_position")["result"]["status"]["gcode_move"]
-    origin = [absolute - logical for absolute, logical in zip(movement["position"], movement["gcode_position"])]
-    sweep.send("SAVE_GCODE_STATE NAME=k2_calibration_park")
-    try:
-        sweep.send("M220 S100", "G91", f"G1 Z{TOWER_PARK_LIFT_MM:g} F600", "G90",
-                   f"G1 X{TOWER_PARK_XY[0] - origin[0]:.6f} Y{TOWER_PARK_XY[1] - origin[1]:.6f} F6000", "M400")
-    finally:
-        sweep.send("RESTORE_GCODE_STATE NAME=k2_calibration_park MOVE=0")
-    position = sweep.status()["toolhead"]["position"]
-    if abs(position[0] - TOWER_PARK_XY[0]) > .5 or abs(position[1] - TOWER_PARK_XY[1]) > .5:
-        raise RuntimeError("Could not verify the toolhead parked away from the tower.")
-
-
 def cap_loops(loops, flow):
-    """Slow every tower loop above the measured Max Flow down to it.
+    """Slow every feature loop above the measured Max Flow down to it.
 
     Capping can leave an acceleration with one distinct flow, which Orca's model ignores, so loops in
     such a group are dropped. The outer and inner walls are always kept.
@@ -130,9 +103,6 @@ def check_request(payload, printer_host):
     mode = payload.get("kind", "pressure_advance")
     if mode not in ("pressure_advance", "max_flow", "flow_then_pa", "adaptive_pa"):
         raise ValueError("Unknown K2 calibration type.")
-    if payload.get("source", "tower") not in ("tower", "chute") or (
-            "source" in payload and mode not in ("adaptive_pa", "flow_then_pa")):
-        raise ValueError("Adaptive PA measures on the tower or in the purge chute.")
     reader = payload.get("reader")
     direct = reader == "continuous"
     if reader is not None and (not direct or mode != "pressure_advance"):
@@ -164,8 +134,7 @@ def check_request(payload, printer_host):
             raise ValueError(f"Set the filament retraction between {low:g} and {high:g} ({key}).")
     if mode in ("adaptive_pa", "flow_then_pa"):
         limit = pa_peak_limit(slot[1], material, payload["temperature_c"], payload["nozzle_mm"])
-        wall_grid({**payload, "max_flow_mm3_s": limit} if mode == "flow_then_pa" else payload, limit)
-        validate_coupon(payload)
+        loop_grid({**payload, "max_flow_mm3_s": limit} if mode == "flow_then_pa" else payload)
     return slot[1], material
 
 
@@ -239,11 +208,8 @@ def run_calibration(host, output, request, cancel, update):
     diameter = request.get("filament_diameter_mm")
     lower_flow = request.get("lower_flow_mm3_s")
     find_max_flow = request.get("kind") == "max_flow"
-    # Chute Adaptive PA measures each loop flow in the purge chute; it shares the chute strokes' setup and cleanup.
-    chute_pa = request.get("kind") == "adaptive_pa" and request.get("source") == "chute"
-    adaptive = request.get("kind") == "adaptive_pa" and not chute_pa
-    chamber = request.get("chamber_temperature_c", 0) if adaptive else 0
-    original_chamber = None
+    # Adaptive PA measures each loop flow in the purge chute; it shares the chute strokes' setup and cleanup.
+    adaptive = request.get("kind") == "adaptive_pa"
     direct = request.get("reader") == "continuous"
     outer_only = direct and lower_flow is None
     extended_stroke = direct and max_flow > PA_PEAK_LIMIT
@@ -263,26 +229,11 @@ def run_calibration(host, output, request, cancel, update):
         raise RuntimeError("The K2 must be idle with the hotend and bed heaters off.")
     if adaptive:
         commands = sweep.read("/printer/gcode/help")["result"]
-        if commands.get(WALL_COMMAND) != WALL_CAPABILITY or "STOCK_PA_CAPTURE" not in commands:
-            raise RuntimeError("Install the K2 printed-wall Adaptive PA adapter before starting this test.")
-        if not {"_BMC_KAMP_INNER", "EXCLUDE_OBJECT_DEFINE", "BED_MESH_CLEAR"} <= commands.keys():
-            raise RuntimeError("Adaptive PA needs KAMP and object definitions for tower bed probing.")
-        if "START_PRINT" not in commands:
-            raise RuntimeError("Adaptive PA runs the printer's START_PRINT macro, which this K2 does not have.")
-        original_corner = sweep.read("/printer/objects/query?toolhead=square_corner_velocity")[
-            "result"]["status"]["toolhead"]["square_corner_velocity"]
-        if chamber:
-            original_chamber = chamber_target(sweep)
-            if original_chamber is None or "SET_HEATER_TEMPERATURE" not in commands:
-                raise RuntimeError("Enable the K2 chamber heater or turn off chamber heating in the filament preset.")
-        conditions = wall_grid(request, pa_peak_limit(slot, material, sweep.temperature, nozzle_mm))
-    elif chute_pa:
-        commands = sweep.read("/printer/gcode/help")["result"]
         if ("STOCK_PA_CAPTURE" not in commands
                 or HOST_LIMITS not in commands.get("STOCK_PA_DIRECT_STROKE", "")):
-            raise RuntimeError("Chute Adaptive PA needs the printer's continuous Auto PA adapter (STOCK_PA_DIRECT_STROKE).")
+            raise RuntimeError("Adaptive PA needs the printer's continuous Auto PA adapter (STOCK_PA_DIRECT_STROKE).")
         peak_limit = pa_peak_limit(slot, material, sweep.temperature, nozzle_mm)
-        conditions = wall_grid(request, peak_limit)
+        conditions = loop_grid(request)
     elif direct or find_max_flow:
         commands = sweep.read("/printer/gcode/help")["result"]
         command = CURRENT_FLOW_COMMAND if find_max_flow else "STOCK_PA_DIRECT_PA_STROKE"
@@ -302,31 +253,22 @@ def run_calibration(host, output, request, cancel, update):
                 raise RuntimeError(f"The printer adapter must support Auto PA above {PA_PEAK_LIMIT:g} mm³/s.")
     elif not state["k2_stock_pa_capture"]:
         raise RuntimeError("The stock pressure adapter has no capture yet.")
-    if direct or adaptive or chute_pa:
+    if direct or adaptive:
         original_limits = motion_limits(state)
         direct_report = {"slot": f"1{slot}", "material": material, "nozzle_mm": nozzle_mm,
                          "temperature_c": sweep.temperature,
                          "flows": {"PEAK": max_flow} if outer_only else {"LOWER": lower_flow, "PEAK": max_flow},
                          "prime_mm_per_stroke": 3.,
                          "captures": [], "completed": False}
-        if adaptive or chute_pa:
+        if adaptive:
             direct_report = {"slot": f"1{slot}", "material": material, "nozzle_mm": nozzle_mm,
-                             "temperature_c": sweep.temperature, "conditions": [], "completed": False}
-        if chute_pa:
-            direct_report.update(source="chute", prime_mm_per_stroke=3., captures=[])
+                             "temperature_c": sweep.temperature, "conditions": [], "prime_mm_per_stroke": 3.,
+                             "completed": False}
     sweep.check_slot(state)
     if max_flow is not None:
         settings = sweep.read("/printer/objects/query?configfile=settings")
         extruder = settings["result"]["status"]["configfile"]["settings"]["extruder"]
         if adaptive:
-            machine = settings["result"]["status"]["configfile"]["settings"]["printer"]
-            ratio = print_settings(request)["flow_ratio"]
-            if (not math.isclose(diameter, extruder["filament_diameter"], rel_tol=.005)
-                    or any(point["flow"] * ratio / point["speed"] > extruder["max_extrude_cross_section"]
-                           or point["speed"] > machine["max_velocity"] or point["acceleration"] > machine["max_accel"]
-                           for point in conditions)):
-                raise RuntimeError("Adaptive PA targets exceed the configured movement or extrusion limits.")
-        elif chute_pa:
             if not math.isclose(diameter, extruder["filament_diameter"], rel_tol=.005):
                 raise RuntimeError("Set the printer's filament diameter in the Orca filament preset.")
         elif find_max_flow:
@@ -352,17 +294,12 @@ def run_calibration(host, output, request, cancel, update):
     sweep.send("SAVE_GCODE_STATE NAME=orca_pa_calibration")
     try:
         update("Preparing the toolhead, loading filament and wiping the nozzle.")
-        prepare_slot(sweep, state, recover_unassigned=direct or adaptive or chute_pa or find_max_flow)
+        prepare_slot(sweep, state, recover_unassigned=direct or adaptive or find_max_flow)
         check_cancel()
         if find_max_flow:
             result = flow_run.run(max_flow)
-        elif chute_pa:
-            points = measure_chute(sweep, conditions, stamp, direct_report, request, update, peak_limit)
-            result = {"candidate": None, "points": points, "source": "chute",
-                      "complete_grid": len(points) == len(conditions) and all(p["pa"] is not None for p in points)}
-            direct_report["completed"] = True
         elif adaptive:
-            points = measure_walls(sweep, conditions, stamp, direct_report, request, update)
+            points = measure_chute(sweep, conditions, stamp, direct_report, request, update, peak_limit)
             result = {"candidate": None, "points": points,
                       "complete_grid": len(points) == len(conditions) and all(p["pa"] is not None for p in points)}
             direct_report["completed"] = True
@@ -394,24 +331,12 @@ def run_calibration(host, output, request, cancel, update):
         check_cancel()
     finally:
         failure = sys.exc_info()[1]
-        idle_state = unverified_cleanup(sweep, failure, adaptive)
-        if not (adaptive and direct_report.get("retracted")):  # Adaptive PA retracts when it parks on the tower.
-            retract_before_cooling(sweep, idle_state, *retraction(request))
+        idle_state = unverified_cleanup(sweep, failure)
+        retract_before_cooling(sweep, idle_state, *retraction(request))
         cleanup = ["M104 S0"]
-        restore_chamber = False
-        if adaptive:
-            cleanup.append("M140 S0")
-            if chamber and original_chamber != chamber and chamber_target(sweep) == chamber:
-                cleanup.append(f"SET_HEATER_TEMPERATURE HEATER=chamber_heater TARGET={original_chamber:g}")
-                restore_chamber = True
-            if direct_report.get("coupon_started") and sweep.status()["toolhead"]["homed_axes"] == "xyz":
-                cleanup.extend(("G91", "G1 Z2 F600", "G90", "M400"))
-            if direct_report.get("start_print"):
-                cleanup.extend(END_RESTORE)
-            cleanup.append(f"SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY={original_corner:g}")
         if find_max_flow:
             cleanup.append("M400")
-        if direct or adaptive or chute_pa:
+        if direct or adaptive:
             cleanup.append(limit_command(original_limits))
         sweep.send(*cleanup, f"SET_PRESSURE_ADVANCE ADVANCE={pa:.12g} SMOOTH_TIME={smooth:.12g}",
                    "RESTORE_GCODE_STATE NAME=orca_pa_calibration MOVE=0")
@@ -419,16 +344,11 @@ def run_calibration(host, output, request, cancel, update):
         final = final_state["extruder"]
         if (final["target"], final["pressure_advance"], final["smooth_time"]) != (0, pa, smooth):
             raise RuntimeError("Could not verify nozzle shutdown and restoration of the original pressure advance.")
-        if restore_chamber and chamber_target(sweep) != original_chamber:
-            raise RuntimeError("Could not verify restoration of the original chamber target.")
-        if adaptive and direct_report.get("coupon_started"):
-            park_away_from_tower(sweep, final_state)
-        else:
-            sweep.park_after_purge(final_state)
-        if (((direct or adaptive or chute_pa) and motion_limits(final_state) != original_limits)
-                or ((direct or adaptive or chute_pa or find_max_flow) and final_state["heater_bed"]["target"])):
+        sweep.park_after_purge(final_state)
+        if (((direct or adaptive) and motion_limits(final_state) != original_limits)
+                or ((direct or adaptive or find_max_flow) and final_state["heater_bed"]["target"])):
             raise RuntimeError("Could not verify the original motion limits and bed heater state.")
-        if ((direct or adaptive or chute_pa) and (direct_report.get("captures") or direct_report.get("conditions")
+        if ((direct or adaptive) and (direct_report.get("captures") or direct_report.get("conditions")
                                                   or direct_report.get("searches"))
                 or (flow_run and flow_run.started_capture)):
             sweep.send(f"STOCK_PA_CAPTURE WINDOWS=4 NAME=orca_direct_handoff_{stamp}")
@@ -436,17 +356,17 @@ def run_calibration(host, output, request, cancel, update):
             sweep.check_filament(final_state)
             if final_state["toolhead"]["homed_axes"] != "xyz" or not final_state["k2_stock_pa_capture"]["samples"]:
                 raise RuntimeError("Could not verify homing and the stock reader after calibration.")
-            if direct or adaptive or chute_pa:
+            if direct or adaptive:
                 direct_report["stock_handoff"] = final_state["k2_stock_pa_capture"]
-        if direct or adaptive or chute_pa:
-            suffix = "adaptive" if adaptive else "chute_adaptive" if chute_pa else "direct"
+        if direct or adaptive:
+            suffix = "chute_adaptive" if adaptive else "direct"
             report_path = sweep.folder / f"{sweep.run_name}_{suffix}_summary.json"
             report_path.write_text(json.dumps(direct_report, indent=2), encoding="utf-8")
             if direct_report["completed"]:
                 result["report_file"] = str(report_path.resolve())
 
     result.update(slot=f"1{slot}", material=material, nozzle_mm=nozzle_mm, temperature_c=sweep.temperature)
-    if not find_max_flow and not adaptive and not chute_pa and result["candidate"] is not None:
+    if not find_max_flow and not adaptive and result["candidate"] is not None:
         record = {"schema": 1, "slot": result["slot"], "material": material,
                   "material_code": sweep.material_code, "nozzle_mm": nozzle_mm,
                   "temperature_c": sweep.temperature, "pressure_advance": result["candidate"],
@@ -483,7 +403,7 @@ def run_job(host, output, request, cancel, update):
     adaptive_request = {**request, "kind": "adaptive_pa", "max_flow_mm3_s": measured, "loops": loops}
     result["loops"] = loops
     try:
-        wall_grid(adaptive_request, measured)
+        loop_grid(adaptive_request)
     except ValueError as error:
         result["pa_message"] = f"Adaptive PA was skipped: capped at {measured:g} mm³/s, {error}"
         return result
@@ -632,8 +552,6 @@ class Handler(BaseHTTPRequestHandler):
                              "standalone_pa_uses_wall_flows": True,
                              "standalone_pa_outer_wall_only": True,
                              "adaptive_pa": True,
-                             "printed_adaptive_pa": True,
-                             "adaptive_pa_profile_preheat": True,
                              "profile_temperature_range": True,
                              "max_flow_then_adaptive_pa": True, "real_feature_loops": True,
                              "chute_adaptive_pa": True,

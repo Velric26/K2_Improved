@@ -13,8 +13,8 @@ sys.modules.setdefault("orca", orca)
 import k2_calibration_plugin as plugin  # noqa: E402
 
 EDITED = types.SimpleNamespace(name="another preset", is_dirty=False)
-LOOPS = {"outer_wall": {"flow": 25., "speed": 200., "acceleration": 5000., "corner_velocity": 0.},
-         "inner_wall": {"flow": 40., "speed": 300., "acceleration": 5000., "corner_velocity": 0.}}
+LOOPS = {"outer_wall": {"flow": 25., "speed": 200., "acceleration": 5000.},
+         "inner_wall": {"flow": 40., "speed": 300., "acceleration": 5000.}}
 SLOT = {"slot": "1C", "material": "ABS", "max_flow": True, "pa_peak_limit_mm3_s": 48}
 
 
@@ -71,15 +71,6 @@ class RequestTest(unittest.TestCase):
         payload = plugin.request_for("flow_then_pa", profile, SLOT, "192.0.2.10", .6, 0., 0., loops=LOOPS)
         self.assertEqual((payload["kind"], payload["temperature_c"], payload["pa_seed"]), ("flow_then_pa", 250, .045))
         self.assertEqual(payload["loops"], LOOPS)
-
-    def test_adaptive_requests_carry_where_to_measure(self):
-        profile = plugin.calibration_profile(Preset(), EDITED)
-        for mode in ("adaptive_pa", "flow_then_pa"):
-            payload = plugin.request_for(mode, profile, SLOT, "192.0.2.10", .6, 0., 0., loops=LOOPS, source="chute")
-            self.assertEqual(payload["source"], "chute")
-        self.assertNotIn("source", plugin.request_for("pressure_advance", profile, SLOT, "192.0.2.10", .6, 20., 0.))
-        with self.assertRaisesRegex(ValueError, "where Adaptive PA measures"):
-            plugin.request_for("adaptive_pa", profile, SLOT, "192.0.2.10", .6, 0., 0., loops=LOOPS, source="bed")
 
     def test_chute_points_report_their_chute_flow(self):
         points = [{"feature": f, "acceleration": 5000, "flow": flow, "pa": .065, "selected_scores": [.04, .04],
@@ -190,46 +181,41 @@ class Bundle:
         return self.values.get(key)
 
 
-class TowerTest(unittest.TestCase):
+class FeatureLoopTest(unittest.TestCase):
     def test_loops_use_the_real_feature_settings(self):
-        loops, notes = plugin.tower_loops(Bundle(), .6, 23.)
+        loops, notes = plugin.feature_loops(Bundle(), .6, 23.)
         self.assertEqual(set(loops), {"outer_wall", "inner_wall", "slowed_outer_wall", "sparse_infill", "solid_infill"})
         self.assertAlmostEqual(loops["outer_wall"]["flow"], 16.6686, places=3)
         self.assertEqual((loops["inner_wall"]["flow"], loops["solid_infill"]["flow"]), (23., 23.))
         self.assertAlmostEqual(loops["slowed_outer_wall"]["speed"], 50.)
         self.assertAlmostEqual(loops["sparse_infill"]["flow"], 20.0023, places=3)
-        self.assertEqual((loops["sparse_infill"]["acceleration"], loops["sparse_infill"]["corner_velocity"]), (12000., 12.))
+        self.assertEqual(loops["sparse_infill"]["acceleration"], 12000.)
         self.assertEqual(loops["outer_wall"]["acceleration"], 5000.)
         self.assertEqual(notes, [])
 
     def test_an_acceleration_with_one_flow_is_left_out(self):
-        loops, notes = plugin.tower_loops(Bundle(sparse_infill_speed="150"), .6, 23.)
+        loops, notes = plugin.feature_loops(Bundle(sparse_infill_speed="150"), .6, 23.)
         self.assertNotIn("sparse_infill", loops)
         self.assertNotIn("solid_infill", loops)
         self.assertIn("Orca ignores", notes[-1])
 
     def test_capped_infill_keeps_one_loop_and_pairs_with_gap_fill(self):
         # A 19 mm³/s filament caps sparse and solid infill to one flow; gap fill gives 12,000 mm/s² its second flow.
-        loops, notes = plugin.tower_loops(Bundle(gap_infill_speed="50"), .6, 19.)
+        loops, notes = plugin.feature_loops(Bundle(gap_infill_speed="50"), .6, 19.)
         self.assertEqual({f for f, v in loops.items() if v["acceleration"] == 12000.}, {"sparse_infill", "gap_fill"})
         self.assertEqual(loops["sparse_infill"]["flow"], 19.)
         self.assertAlmostEqual(loops["gap_fill"]["flow"], 8.3343, places=3)
         self.assertIn("same flow and acceleration", notes[0])
 
     def test_gap_fill_is_left_out_when_its_acceleration_already_has_two_flows(self):
-        loops, _ = plugin.tower_loops(Bundle(gap_infill_speed="150"), .6, 23.)
+        loops, _ = plugin.feature_loops(Bundle(gap_infill_speed="150"), .6, 23.)
         self.assertNotIn("gap_fill", loops)
         self.assertEqual({f for f, v in loops.items() if v["acceleration"] == 12000.}, {"sparse_infill", "solid_infill"})
 
-    def test_print_settings_follow_the_printer_unless_the_filament_overrides(self):
-        retraction, settings = plugin.tower_print_settings(Bundle(), Preset(**PETG), "textured_plate")
-        self.assertEqual(retraction, {"retraction_mm": 1.5, "retraction_speed_mm_s": 30.})
-        self.assertEqual((settings["z_hop_mm"], settings["wipe_mm"]), (.4, 2.))
-        self.assertAlmostEqual(settings["wipe_retract_fraction"], .3)
-        self.assertAlmostEqual(settings["flow_ratio"], .97)
-        self.assertFalse(settings["outer_wall_first"])
-        self.assertEqual(settings["bed_temperature_other_c"], 70)
-        override = plugin.tower_print_settings(Bundle(), Preset(**{**PETG, "filament_retraction_length": ["0.8"]}))[0]
+    def test_retraction_follows_the_printer_unless_the_filament_overrides(self):
+        self.assertEqual(plugin.filament_retraction(Bundle(), Preset(**PETG)),
+                         {"retraction_mm": 1.5, "retraction_speed_mm_s": 30.})
+        override = plugin.filament_retraction(Bundle(), Preset(**{**PETG, "filament_retraction_length": ["0.8"]}))
         self.assertEqual(override["retraction_mm"], .8)
 
 

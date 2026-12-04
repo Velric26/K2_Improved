@@ -58,14 +58,8 @@ PAGE = """<!doctype html>
   <div class="actions">
     <button type="button" id="flow">Auto Max Flow<small>Purge chute</small></button>
     <button type="button" id="pa">Auto PA<small>Purge chute</small></button>
-    <button type="button" id="adaptive">Auto Adaptive PA<small id="adaptive-where">Purge chute</small></button>
-    <button type="button" id="both" class="wide">Max Flow, then Auto Adaptive PA<small id="both-where">Measures Max Flow, then Adaptive PA with flows capped at it, all in the purge chute</small></button>
-  </div>
-  <div class="fields">
-    <label>Adaptive PA measures in<select id="source">
-      <option value="chute">Purge chute · one PA per loop flow</option>
-      <option value="tower">Printed tower · each loop's flow and acceleration</option>
-    </select></label>
+    <button type="button" id="adaptive">Auto Adaptive PA<small>Purge chute</small></button>
+    <button type="button" id="both" class="wide">Max Flow, then Auto Adaptive PA<small>Measures Max Flow, then Adaptive PA with flows capped at it, all in the purge chute</small></button>
   </div>
   <div class="tools">
     <button type="button" id="refresh">Refresh presets and slots</button>
@@ -112,12 +106,6 @@ PAGE = """<!doctype html>
     el('pa').disabled = !ready;
     el('adaptive').disabled = !ready || !state.adaptive_supported;
     el('both').disabled = !flow || !state.adaptive_supported;
-    el('source').disabled = state.busy;
-    const chute = el('source').value === 'chute';
-    el('adaptive-where').textContent = chute ? 'Purge chute' : 'Prints a tower';
-    el('both-where').textContent = chute
-      ? 'Measures Max Flow, then Adaptive PA with flows capped at it, all in the purge chute'
-      : 'Measures Max Flow in the chute, then prints the tower with flows capped at it';
     el('preset').disabled = state.busy || !state.profiles.length;
     el('slot').disabled = state.busy || !preset || Boolean(preset.issue);
     el('refresh').disabled = state.busy;
@@ -126,11 +114,10 @@ PAGE = """<!doctype html>
   }
   el('preset').onchange = () => updateSlots('');
   el('slot').onchange = updateButtons;
-  el('source').onchange = updateButtons;
   for (const [id, mode] of Object.entries({flow:'max_flow', pa:'pressure_advance',
                                            adaptive:'adaptive_pa', both:'flow_then_pa'})) {
     el(id).onclick = () => {
-      send('start', {mode, preset:el('preset').value, slot:el('slot').value, source:el('source').value});
+      send('start', {mode, preset:el('preset').value, slot:el('slot').value});
     };
   }
   for (const type of ['refresh','cancel','apply']) el(type).onclick = () => send(type);
@@ -286,13 +273,12 @@ def wall_flow(bundle, nozzle, wall):
     return area * speed
 
 
-TOWER_ACCEL_LIMIT = 12000.  # The printer adapter's highest tower acceleration.
 LOOP_LABELS = {"outer_wall": "Outer wall", "inner_wall": "Inner wall", "solid_infill": "Internal solid infill",
                "sparse_infill": "Sparse infill", "gap_fill": "Gap fill", "slowed_outer_wall": "Slowed outer wall"}
 
 
-def tower_loops(bundle, nozzle, ceiling):
-    """The real flow, speed, acceleration and corner speed of each feature the tower measures.
+def feature_loops(bundle, nozzle, ceiling):
+    """The real flow, speed and acceleration of each feature the Adaptive PA model covers.
 
     Returns the loops and notes about features left out. Orca ignores an acceleration with a single
     flow, so the infill pair is dropped when its two flows match.
@@ -303,33 +289,27 @@ def tower_loops(bundle, nozzle, ceiling):
     default = config("default_acceleration") or 0.
     if not math.isfinite(default) or default <= 0:
         raise ValueError("Set a positive normal printing acceleration in the active process preset.")
-    cap = min(config("machine_max_acceleration_extruding") or float("inf"), TOWER_ACCEL_LIMIT)
-    default_corner = config("default_jerk") or 0.
+    cap = config("machine_max_acceleration_extruding") or float("inf")
 
-    def corner(key):
-        return (config(key) or default_corner) if default_corner else 0.
-
-    def loop(area, speed, accel, corner_velocity):
+    def loop(area, speed, accel):
         speed = min(speed or ceiling / area, ceiling / area)
-        return {"flow": min(speed * area, ceiling), "speed": speed, "acceleration": min(accel or default, cap),
-                "corner_velocity": corner_velocity}
+        return {"flow": min(speed * area, ceiling), "speed": speed, "acceleration": min(accel or default, cap)}
 
     loops, notes = {}, []
     for wall in ("outer", "inner"):
         area, speed = wall_geometry(bundle, nozzle, wall)
-        loops[f"{wall}_wall"] = loop(area, speed, config(f"{wall}_wall_acceleration"), corner(f"{wall}_wall_jerk"))
+        loops[f"{wall}_wall"] = loop(area, speed, config(f"{wall}_wall_acceleration"))
     outer_area, outer_speed = wall_geometry(bundle, nozzle, "outer")
     slowed = config("small_perimeter_speed", outer_speed)
     if slowed and slowed < loops["outer_wall"]["speed"]:
-        loops["slowed_outer_wall"] = {**loops["outer_wall"], **loop(outer_area, slowed, loops["outer_wall"]["acceleration"],
-                                                                     loops["outer_wall"]["corner_velocity"])}
+        loops["slowed_outer_wall"] = loop(outer_area, slowed, loops["outer_wall"]["acceleration"])
     else:
         notes.append("Slowed outer wall left out: no small-perimeter speed below the outer-wall speed.")
     for feature, prefix in (("sparse_infill", "sparse_infill"), ("solid_infill", "internal_solid_infill")):
         speed = config(f"{prefix}_speed")
         if speed:
             loops[feature] = loop(line_area(bundle, nozzle, f"{prefix}_line_width"), speed,
-                                  config(f"{prefix}_acceleration", default), corner("infill_jerk"))
+                                  config(f"{prefix}_acceleration", default))
     if ("solid_infill" in loops and "sparse_infill" in loops and loops["solid_infill"]["acceleration"]
             == loops["sparse_infill"]["acceleration"]
             and round(loops["solid_infill"]["flow"], 2) == round(loops["sparse_infill"]["flow"], 2)):
@@ -339,7 +319,7 @@ def tower_loops(bundle, nozzle, ceiling):
     # acceleration has a single flow, so it gives that acceleration the second flow Orca needs.
     gap = config("gap_infill_speed")
     if gap:
-        gap_loop = loop(line_area(bundle, nozzle, "line_width"), gap, default, corner("default_jerk"))
+        gap_loop = loop(line_area(bundle, nozzle, "line_width"), gap, default)
         flows = {round(v["flow"], 2) for v in loops.values() if v["acceleration"] == gap_loop["acceleration"]}
         if len(flows) == 1 and round(gap_loop["flow"], 2) not in flows:
             loops["gap_fill"] = gap_loop
@@ -357,83 +337,14 @@ def tower_loops(bundle, nozzle, ceiling):
     return loops, notes
 
 
-def tower_print_settings(bundle, preset, bed_key=None):
-    """Real-print settings for the tower: printer defaults, overridden by the filament where it does."""
-    def config(key, base=None):
-        return setting(bundle.full_config_value(key), base)
+def filament_retraction(bundle, preset):
+    """Retraction length and speed: the printer's, overridden by the filament where it does."""
+    def either(key):
+        value = setting(preset.config_value(f"filament_{key}"))
+        return setting(bundle.full_config_value(key)) if value is None else value
 
-    def filament(key, base=None):
-        return setting(preset.config_value(key), base)
-
-    def either(key, base=None):
-        value = filament(f"filament_{key}", base)
-        return config(key, base) if value is None else value
-
-    def flag(value):
-        return scalar(value) in (True, 1, "1", "true")
-
-    retract = either("retraction_length") or 0.
-    retract_speed = either("retraction_speed") or 30.
-    wipe_raw = scalar(preset.config_value("filament_wipe"))
-    wipe = flag(bundle.full_config_value("wipe")) if wipe_raw in (None, "", "nil") else flag(wipe_raw)
-    # Share of the retraction done before the wipe move; the rest happens while wiping.
-    before_share = (either("retract_before_wipe", 1.) or 0.) if wipe else 1.
-    travel_accel = config("travel_acceleration") or config("default_acceleration")
-    decel = config("accel_to_decel_factor", 1.) if flag(bundle.full_config_value("accel_to_decel_enable")) else 1.
-    other_bed = filament(bed_key + "_temp") if bed_key else None
-    settings = {
-        "retraction_mm": retract, "retraction_speed_mm_s": retract_speed,
-        "deretraction_speed_mm_s": either("deretraction_speed") or retract_speed,
-        "restart_extra_mm": either("retract_restart_extra") or 0.,
-        "z_hop_mm": either("z_hop") or 0., "wipe_mm": (either("wipe_distance") or 0.) if wipe else 0.,
-        "wipe_retract_fraction": max(0., min(1., 1. - before_share)),
-        "travel_speed_mm_s": config("travel_speed") or 150., "travel_acceleration": travel_accel or 5000.,
-        "decel_factor": max(.1, min(1., decel or 1.)),
-        "flow_ratio": (filament("filament_flow_ratio") or 1.) * (config("print_flow_ratio") or 1.),
-        "outer_wall_first": str(scalar(bundle.full_config_value("wall_sequence"))).startswith("outer"),
-        "fan_min_percent": filament("fan_min_speed") or 0., "fan_max_percent": filament("fan_max_speed") or 0.,
-        "fan_cooling_layer_time_s": filament("fan_cooling_layer_time") or 0.,
-        "slow_down_layer_time_s": filament("slow_down_layer_time") or 0.,
-        "fan_off_layers": int(filament("close_fan_the_first_x_layers") or 1),
-        "aux_fan_percent": filament("additional_cooling_fan_speed") or 0.}
-    if other_bed:
-        settings["bed_temperature_other_c"] = int(other_bed)
-    retraction = {key: settings.pop(key) for key in ("retraction_mm", "retraction_speed_mm_s")}
-    return retraction, settings
-
-
-def coupon_settings(bundle, preset):
-    plate = scalar(bundle.full_config_value("curr_bed_type"))
-    if plate in (None, "", "Default Plate"):
-        plate = scalar(bundle.current_printer_preset().config_value("default_bed_type")) or "Textured PEI Plate"
-    if plate == "Default Plate":
-        plate = "Textured PEI Plate"
-    key = {"Textured PEI Plate": "textured_plate", "High Temp Plate": "hot_plate",
-           "Engineering Plate": "eng_plate", "Cool Plate": "cool_plate",
-           "Textured Cool Plate": "textured_cool_plate", "Supertack Plate": "supertack_plate"}.get(plate)
-    if key is None:
-        raise ValueError("Select a known bed type for the Adaptive PA coupon.")
-    bed = scalar(preset.config_value(key + "_temp_initial_layer"))
-    if bed is None:
-        raise ValueError(f"Set a first-layer bed temperature for {plate} in the filament preset.")
-    chamber = chamber_min = 0
-    if scalar(preset.config_value("activate_chamber_temp_control")) in (True, 1, "1", "true"):
-        value = scalar(preset.config_value("chamber_temperature"))
-        if value is None:
-            raise ValueError("Set a build chamber temperature in the selected filament preset.")
-        chamber = int(str(value).split(",", 1)[0])
-        if not 0 <= chamber <= 60:
-            raise ValueError("Set the Adaptive PA filament chamber target to 0–60 °C.")
-        # Orca's K2 start G-code passes this as START_PRINT CHAMBER_MIN.
-        minimum = scalar(preset.config_value("chamber_minimal_temperature"))
-        chamber_min = int(float(str(minimum).split(",", 1)[0])) if minimum not in (None, "") else 0
-        if not 0 <= chamber_min <= chamber:
-            raise ValueError("Set the minimal chamber temperature between 0 °C and the chamber target.")
-    _, settings = tower_print_settings(bundle, preset, key)
-    return {"print_settings": settings, "bed_temperature_c": int(str(bed).split(",", 1)[0]),
-            "chamber_temperature_c": chamber, "chamber_minimum_c": chamber_min,
-            "layer_height_mm": float(scalar(bundle.full_config_value("layer_height"))),
-            "first_layer_height_mm": float(scalar(bundle.full_config_value("initial_layer_print_height")))}
+    return {"retraction_mm": either("retraction_length") or 0.,
+            "retraction_speed_mm_s": either("retraction_speed") or 30.}
 
 
 def selected_nozzle(bundle, printer=None):
@@ -446,11 +357,9 @@ def selected_nozzle(bundle, printer=None):
     return float(scalar(preset.config_value("nozzle_diameter")))
 
 
-def request_for(mode, profile, slot, printer, nozzle, outer, inner, *, loops=None, source="tower"):
+def request_for(mode, profile, slot, printer, nozzle, outer, inner, *, loops=None):
     if mode not in MODES:
         raise ValueError("Choose a calibration.")
-    if source not in ("tower", "chute"):
-        raise ValueError("Choose where Adaptive PA measures.")
     if slot["material"] != profile["material"]:
         raise ValueError("The CFS material needs to match the filament preset.")
     if mode in ("max_flow", "flow_then_pa") and not slot["max_flow"]:
@@ -468,7 +377,7 @@ def request_for(mode, profile, slot, printer, nozzle, outer, inner, *, loops=Non
                              f"at {profile['temperature']} °C for {profile['material']} in CFS {slot['slot']}.")
         payload.update(reader="continuous", max_flow_mm3_s=peak)
     elif mode in ("adaptive_pa", "flow_then_pa"):
-        payload.update(loops=loops, pa_seed=float(profile["pa"]), source=source)
+        payload.update(loops=loops, pa_seed=float(profile["pa"]))
     return payload
 
 
@@ -637,7 +546,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
             self.health = health
             self.publish(busy=False, printer=health["printer"], slots=setup["slots"], status=status,
                          calibration_supported=supported, adaptive_supported=bool(
-                             health.get("printed_adaptive_pa") and health.get("adaptive_pa_profile_preheat")))
+                             health.get("chute_adaptive_pa")))
         except ConnectionRefusedError:
             self.health = {}
             self.publish(busy=False, printer=None, slots=[], calibration_supported=False,
@@ -648,7 +557,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
             self.publish(busy=False, printer=None, slots=[], calibration_supported=False,
                          status=f"Could not read the K2. {error}")
 
-    def start(self, mode, name, address, source="tower"):
+    def start(self, mode, name, address):
         if not self.health:
             raise RuntimeError("Connect the K2 companion and refresh the slots.")
         slot = next((s for s in self.state["slots"] if s["slot"] == address), None)
@@ -664,49 +573,29 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
         inner = 0.
         loops, notes = None, []
         if mode == "adaptive_pa":
-            loops, notes = tower_loops(bundle, nozzle, profile["flow"])
+            loops, notes = feature_loops(bundle, nozzle, profile["flow"])
         elif mode == "flow_then_pa":
             # The measured Max Flow caps these targets once step 1 finishes.
-            loops, notes = tower_loops(bundle, nozzle, slot["pa_peak_limit_mm3_s"])
-        chute = source == "chute" and mode in ("adaptive_pa", "flow_then_pa")
-        if chute and not self.health.get("chute_adaptive_pa"):
-            raise RuntimeError("Restart the K2 companion with the chute Adaptive PA update.")
-        payload = request_for(mode, profile, slot, self.health["printer"], nozzle, outer, inner, loops=loops,
-                              source=source)
+            loops, notes = feature_loops(bundle, nozzle, slot["pa_peak_limit_mm3_s"])
+        payload = request_for(mode, profile, slot, self.health["printer"], nozzle, outer, inner, loops=loops)
         # Printer retraction, overridden by the filament where it does, for every calibration. It stays out of
         # the profile, which Apply compares against the preset to confirm nothing changed.
-        payload.update(tower_print_settings(bundle, preset)[0])
+        payload.update(filament_retraction(bundle, preset))
         text = (f"{MODES[mode]} · {profile['name']} · CFS {address} · {nozzle:g} mm nozzle\n\n"
-                + ("Keep the purge chute clear" if mode == "max_flow" or chute else "Clear the build plate and purge chute")
+                + "Keep the purge chute clear"
                 + " and stay by the printer. "
                 + f"The nozzle will heat to {profile['temperature']} °C and the toolhead will move.")
         if mode == "pressure_advance":
             text += f"\n\nOuter-wall PA target from the active process preset: {payload['max_flow_mm3_s']:.4g} mm³/s."
         elif mode in ("adaptive_pa", "flow_then_pa"):
-            payload.update(coupon_settings(bundle, preset))
             if mode == "flow_then_pa":
                 text += ("\n\nStep 1 measures Max Flow. Step 2 then runs Auto Adaptive PA with the loop flow targets "
-                         "capped at the measured Max Flow."
-                         + ("" if chute else " Keep the purge chute and build area clear throughout both tests."))
-        if mode in ("adaptive_pa", "flow_then_pa") and chute:
+                         "capped at the measured Max Flow.")
             text += ("\n\nAdaptive PA is measured in the purge chute: one PA search per distinct loop flow, with "
                      "the stock nozzle wipe between strokes. Acceleration does not change the chute PA, so every "
                      "loop at a flow takes that flow's PA. No bed heating or printing.")
             for feature, target in loops.items():
                 text += f"\n{LOOP_LABELS[feature]}: {target['flow']:.4g} mm³/s, {target['acceleration']:.4g} mm/s²"
-            for note in notes:
-                text += f"\n{note}"
-        elif mode in ("adaptive_pa", "flow_then_pa"):
-            text += ("\n\nThe printer runs its normal START_PRINT, as for a print of this filament: bed "
-                     f"{payload['bed_temperature_c']} °C, homing, a bed mesh around the tower and brim, and a nozzle wipe.")
-            if payload["chamber_temperature_c"]:
-                text += (f"\nThe chamber heats to {payload['chamber_temperature_c']} °C and START_PRINT waits for "
-                         f"{payload['chamber_minimum_c']} °C.")
-            text += ("\nEvery tower layer prints one loop per feature at your real settings and records pressure "
-                     "through the corners. Finished loops stop; at least two loops print per layer.")
-            for feature, target in loops.items():
-                text += (f"\n{LOOP_LABELS[feature]}: {target['flow']:.4g} mm³/s at {target['speed']:.4g} mm/s, "
-                         f"{target['acceleration']:.4g} mm/s²")
             for note in notes:
                 text += f"\n{note}"
         if orca.host.ui.message(text, title=self.get_name(), buttons="yes_no", icon="question") != "yes":
@@ -811,7 +700,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
             if action == "refresh":
                 self.refresh()
             elif action == "start":
-                self.start(message["mode"], message["preset"], message["slot"], message.get("source", "tower"))
+                self.start(message["mode"], message["preset"], message["slot"])
             elif action == "apply" and self.apply_result:
                 self.apply()
         except (RuntimeError, ValueError, KeyError, TypeError, IndexError) as error:

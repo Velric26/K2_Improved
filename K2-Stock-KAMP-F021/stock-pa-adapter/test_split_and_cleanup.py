@@ -34,28 +34,28 @@ class CleanupTest(unittest.TestCase):
 
     def test_idle_printer_continues_to_normal_cleanup(self):
         sweep = self.sweep("standby")
-        unverified_cleanup(sweep, None, False)
+        unverified_cleanup(sweep, None)
         sweep.send.assert_not_called()
 
     def test_busy_printer_keeps_the_original_error_and_cuts_heaters(self):
         sweep = self.sweep("error")
         original = RuntimeError("Probe failed.")
         with self.assertRaisesRegex(RuntimeError, "Probe failed. .*heaters were switched off") as caught:
-            unverified_cleanup(sweep, original, True)
+            unverified_cleanup(sweep, original)
         self.assertIs(caught.exception.__cause__, original)
-        sweep.send.assert_called_once_with("M104 S0", "M140 S0")
+        sweep.send.assert_called_once_with("M104 S0")
 
     def test_cancel_stays_a_cancel_and_a_running_print_is_left_alone(self):
         sweep = self.sweep("printing")
         with self.assertRaisesRegex(Cancelled, "Check the heaters"):
-            unverified_cleanup(sweep, Cancelled("Calibration canceled."), False)
+            unverified_cleanup(sweep, Cancelled("Calibration canceled."))
         sweep.send.assert_not_called()
 
     def test_unreachable_printer_reports_the_original_error(self):
         sweep = Mock()
         sweep.status.side_effect = OSError("timed out")
         with self.assertRaisesRegex(RuntimeError, "Probe failed. Cleanup could not reach the printer"):
-            unverified_cleanup(sweep, RuntimeError("Probe failed."), False)
+            unverified_cleanup(sweep, RuntimeError("Probe failed."))
 
 
 class StallWatchTest(unittest.TestCase):

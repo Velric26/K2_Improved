@@ -11,9 +11,6 @@ from collections import deque
 from pathlib import Path
 from typing import NamedTuple
 
-from .adaptive_pa_motion import MAX_PA
-from .adaptive_pa_motion import MAX_ACCEL, MAX_LAYER_Z, MAX_LOOP_INSET, MAX_LOOPS, MIN_ACCEL, PRINT_CAPABILITY, PRINT_COMMAND
-from .adaptive_pa_motion import ring_gcode, wall_ring
 from .k2_stock_pa_zip import unzip_data
 
 
@@ -158,7 +155,6 @@ class StockDirectPressure:
                                     desc=f"Capture a bounded pressure stroke including a measured Max Flow peak ({HOST_LIMITS})")
         self.gcode.register_command("STOCK_PA_DIRECT_PA_STROKE", self.cmd_STROKE,
                                     desc="Capture a continuous pressure stroke for the selected CFS slot")
-        self.gcode.register_command(PRINT_COMMAND, self.cmd_PRINT_WALL, desc=PRINT_CAPABILITY)
         self.gcode.register_command("STOCK_PA_DIRECT_FLOW", self.cmd_FLOW,
                                     desc="Capture a two-second extrusion-only flow probe over the purge chute")
         self.gcode.register_command("STOCK_PA_DIRECT_MOTOR_TEST", self.cmd_MOTOR_TEST,
@@ -357,134 +353,6 @@ class StockDirectPressure:
 
         self.check_purge_position(gcmd, slot, material_code, target)
         self.benchmark(gcmd, 1, True, stroke, feeds, nozzle_target=target)
-
-    def cmd_PRINT_WALL(self, gcmd):
-        """Print one tower layer as a list of loops in a single pressure capture, like a real print.
-
-        LOOPS lists the loops in print order as "inset,flow,speed,accel,corner,measured/...". The
-        capture starts with the nozzle still over the prime tower, which gives the pressure baseline.
-        The stroke then retracts, lifts, travels and unretracts as the slicer would, prints every
-        loop back to back with its own acceleration and corner speed, wipes, retracts and returns to
-        PARK_X/PARK_Y. Capture setup and the file save happen over the tower.
-        """
-        slot, material, target, diameter = self.flow_profile(gcmd)
-        z = gcmd.get_float("Z", minval=.14, maxval=MAX_LAYER_Z)
-        bed_target = gcmd.get_int("BED", minval=45, maxval=110)
-        span = gcmd.get_float("SPAN")
-        park = (gcmd.get_float("PARK_X"), gcmd.get_float("PARK_Y"))
-        retract = gcmd.get_float("RETRACT", 1., minval=0., maxval=5.)
-        retract_speed = gcmd.get_float("RETRACT_SPEED", 30., minval=5., maxval=100.)
-        deretract_speed = gcmd.get_float("DERETRACT_SPEED", retract_speed, minval=5., maxval=100.)
-        restart_extra = gcmd.get_float("RESTART_EXTRA", 0., minval=0., maxval=2.)
-        z_hop = gcmd.get_float("ZHOP", 0., minval=0., maxval=2.)
-        wipe = gcmd.get_float("WIPE", 0., minval=0., maxval=10.)
-        wipe_retract = gcmd.get_float("WIPE_RETRACT", 1., minval=0., maxval=1.)  # Share retracted during the wipe.
-        travel_speed = gcmd.get_float("TRAVEL_SPEED", 150., minval=20., maxval=1000.)
-        travel_accel = gcmd.get_float("TRAVEL_ACCEL", 5000., minval=MIN_ACCEL, maxval=50000.)
-        decel_factor = gcmd.get_float("DECEL_FACTOR", 1., minval=.1, maxval=1.)
-        now = self.reactor.monotonic()
-        toolhead = self.printer.lookup_object("toolhead")
-        head = toolhead.get_status(now)
-        settings = self.printer.lookup_object("configfile").get_status(now)["settings"]
-        ext = settings["extruder"]
-        max_accel = settings["printer"]["max_accel"]
-        loops = []
-        try:
-            rows = [row.split(",") for row in gcmd.get("LOOPS").split("/") if row]
-            if not 1 <= len(rows) <= MAX_LOOPS or any(len(row) != 6 for row in rows):
-                raise ValueError(f"LOOPS needs 1 to {MAX_LOOPS} loops of inset,flow,speed,accel,corner,measured.")
-            for row in rows:
-                inset, flow, speed, accel, corner = (float(value) for value in row[:5])
-                measured = row[5] == "1"
-                if (not all(math.isfinite(v) for v in (inset, flow, speed, accel, corner))
-                        or not 0 <= inset <= MAX_LOOP_INSET or not 0 < flow <= self.flow_limit(diameter)
-                        or not MIN_ACCEL <= accel <= min(MAX_ACCEL, max_accel) or not 0 <= corner <= 25.
-                        or speed > head["max_velocity"] or flow / speed > ext["max_extrude_cross_section"]):
-                    raise ValueError("A tower loop exceeds the live motion or extrusion limits.")
-                start, moves = wall_ring(span, inset, flow, speed, diameter)
-                loops.append({"start": start, "moves": moves, "flow": flow, "speed": speed, "accel": accel,
-                              "corner": corner, "measured": measured})
-        except ValueError as error:
-            raise gcmd.error(str(error))
-        pa = toolhead.get_extruder().get_status(now)["pressure_advance"]
-        if (not math.isclose(diameter, ext["filament_diameter"], rel_tol=.005) or not 0 <= pa <= MAX_PA
-                or not all(math.isfinite(v) for v in park)):
-            raise gcmd.error("The tower layer needs the set filament diameter, a valid PA and park point.")
-        points = [park, *(point for loop in loops for point in [loop["start"], *(m[:2] for m in loop["moves"])])]
-
-        def check_position(expected):
-            eventtime = self.reactor.monotonic()
-            self.check_extrusion_state(gcmd, slot, material, target)
-            position = self.printer.lookup_object("gcode_move").get_status(eventtime)
-            if (any(b is not None and abs(a - b) > .015 for a, b in zip(position["gcode_position"], expected))
-                    or any(abs(value) > .001 for value in position["homing_origin"][:3])):
-                raise gcmd.error("Start each tower layer from the prime tower at the layer height.")
-            mesh = self.printer.lookup_object("bed_mesh").get_status(eventtime)
-            if (not mesh["profile_name"]
-                    or any(any(not lo <= value <= hi for value, lo, hi in zip(point, mesh["mesh_min"], mesh["mesh_max"]))
-                           for point in points)):
-                raise gcmd.error("The tower layer requires an active bed mesh covering it.")
-            bed = self.printer.lookup_object("heaters").lookup_heater("heater_bed").get_status(eventtime)
-            if bed["target"] != bed_target or abs(bed["temperature"] - bed_target) > 5:
-                raise gcmd.error("The bed is outside the tower layer's target range.")
-
-        planned = {"filament_diameter_mm": diameter, "z": z, "loops": []}
-        run = self.gcode.run_script_from_command
-
-        def limits(accel, corner):
-            return (f"SET_VELOCITY_LIMIT ACCEL={accel:.8g} ACCEL_TO_DECEL={accel * decel_factor:.8g} "
-                    f"SQUARE_CORNER_VELOCITY={corner:.8g}")
-
-        def mark(record, key):
-            toolhead.register_lookahead_callback(lambda end: record.__setitem__(key, end))
-
-        def stroke():
-            first = loops[0]["start"]
-            run("\n".join([limits(travel_accel, head["square_corner_velocity"]),
-                           *([f"G1 E-{retract:.4f} F{retract_speed * 60:.0f}"] if retract else []),
-                           f"G1 Z{z + z_hop:.5f} F600", f"G1 X{first[0]:.5f} Y{first[1]:.5f} F{travel_speed * 60:.0f}",
-                           f"G1 Z{z:.5f} F600",
-                           *([f"G1 E{retract + restart_extra:.4f} F{deretract_speed * 60:.0f}"] if retract else [])]))
-            check_position((first[0], first[1], z))
-            for index, loop in enumerate(loops):
-                record = {key: loop[key] for key in ("flow", "speed", "accel", "corner", "measured")}
-                lines = [limits(loop["accel"], loop["corner"])]
-                if index:
-                    lines.append(f"G1 X{loop['start'][0]:.5f} Y{loop['start'][1]:.5f} F{travel_speed * 60:.0f}")
-                run("\n".join(lines))
-                mark(record, "start")
-                run("\n".join(ring_gcode(loop["moves"], loop["speed"])))
-                mark(record, "end")
-                planned["loops"].append(record)
-            last = loops[-1]
-            (sx, sy), (px, py) = last["moves"][-1][:2], last["moves"][-2][:2]
-            length = math.hypot(px - sx, py - sy)
-            lines = [limits(travel_accel, head["square_corner_velocity"])]
-            before = retract * (1 - wipe_retract) if wipe else retract
-            if before:
-                lines.append(f"G1 E-{before:.4f} F{retract_speed * 60:.0f}")
-            if wipe and length:
-                distance = min(wipe, length)
-                wx, wy = sx + (px - sx) * distance / length, sy + (py - sy) * distance / length
-                lines.append(f"G1 X{wx:.5f} Y{wy:.5f} E-{retract - before:.4f} F{travel_speed * 60:.0f}")
-            elif retract - before:
-                lines.append(f"G1 E-{retract - before:.4f} F{retract_speed * 60:.0f}")
-            lines += [f"G1 Z{z + z_hop:.5f} F600", f"G1 X{park[0]:.5f} Y{park[1]:.5f} F{travel_speed * 60:.0f}", "M400"]
-            run("\n".join(lines))
-
-        self.check_idle(gcmd, target, bed_target)
-        check_position((None, None, z))
-        self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=k2_pa_print_wall")
-        try:
-            self.gcode.run_script_from_command("G90\nM83\nM220 S100\nM221 S100")
-            self.benchmark(gcmd, 1, True, stroke, nozzle_target=target, bed_target=bed_target,
-                           lead_seconds=.35, stream=True, planned=planned)
-        finally:
-            self.gcode.run_script_from_command(
-                f"SET_VELOCITY_LIMIT ACCEL={head['max_accel']:.12g} "
-                f"ACCEL_TO_DECEL={head['max_accel_to_decel']:.12g} "
-                f"SQUARE_CORNER_VELOCITY={head['square_corner_velocity']:.12g}\n"
-                "RESTORE_GCODE_STATE NAME=k2_pa_print_wall MOVE=0")
 
     def cmd_FLOW(self, gcmd):
         slot, material_code, target, diameter = self.flow_profile(gcmd)
