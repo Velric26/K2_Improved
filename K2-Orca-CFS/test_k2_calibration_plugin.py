@@ -72,6 +72,22 @@ class RequestTest(unittest.TestCase):
         self.assertEqual((payload["kind"], payload["temperature_c"], payload["pa_seed"]), ("flow_then_pa", 250, .045))
         self.assertEqual(payload["loops"], LOOPS)
 
+    def test_adaptive_requests_carry_where_to_measure(self):
+        profile = plugin.calibration_profile(Preset(), EDITED)
+        for mode in ("adaptive_pa", "flow_then_pa"):
+            payload = plugin.request_for(mode, profile, SLOT, "192.0.2.10", .6, 0., 0., loops=LOOPS, source="chute")
+            self.assertEqual(payload["source"], "chute")
+        self.assertNotIn("source", plugin.request_for("pressure_advance", profile, SLOT, "192.0.2.10", .6, 20., 0.))
+        with self.assertRaisesRegex(ValueError, "where Adaptive PA measures"):
+            plugin.request_for("adaptive_pa", profile, SLOT, "192.0.2.10", .6, 0., 0., loops=LOOPS, source="bed")
+
+    def test_chute_points_report_their_chute_flow(self):
+        points = [{"feature": f, "acceleration": 5000, "flow": flow, "pa": .065, "selected_scores": [.04, .04],
+                   "chute_flow": 21.3} for f, flow in (("outer_wall", 20.16), ("inner_wall", 21.84))]
+        text, changes = plugin.describe_result("adaptive_pa", {"points": points}, {})
+        self.assertIn("chute 21.3 mm³/s", text)
+        self.assertIn("0.0650,20.16,5000", changes["adaptive_pressure_advance_model"])
+
     def test_auto_pa_uses_the_slot_flow_limit(self):
         profile = plugin.calibration_profile(Preset(filament_max_volumetric_speed=["60"]), EDITED)
         with self.assertRaisesRegex(ValueError, "up to 48"):

@@ -588,6 +588,7 @@ class HelperTest(unittest.TestCase):
                                       "adaptive_pa_profile_preheat": True,
                                       "profile_temperature_range": True,
                                       "max_flow_then_adaptive_pa": True, "real_feature_loops": True,
+                                      "chute_adaptive_pa": True,
                                   "supported_nozzles_mm": [.4, .6],
                                   "pa_peak_limit_mm3_s": 24})
                     first = request(base, "POST", PAYLOAD)

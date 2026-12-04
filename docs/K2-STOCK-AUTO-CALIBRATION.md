@@ -5,7 +5,7 @@
 ## Run a calibration in Orca
 
 1. Start the [Windows launcher](../K2-Orca-CFS/Start-K2-AutoPA-Orca.cmd) with the printer address and official Orca executable as described in the [setup instructions](../README.md#set-up-the-orca-companion). It starts the PC companion on `127.0.0.1:8766`. Activate **K2 Calibration** in Orca’s Plugins window on first use.
-2. Press **Space** and open **Auto Calibrations**. The list shows saved user filament presets that Orca marks compatible with the active printer and nozzle. After changing the nozzle in Orca, use **Refresh presets and slots** and choose a preset and its matching CFS slot. Keep the purge chute clear and supervise the calibration. Adaptive PA also needs a clear plate.
+2. Press **Space** and open **Auto Calibrations**. The list shows saved user filament presets that Orca marks compatible with the active printer and nozzle. After changing the nozzle in Orca, use **Refresh presets and slots** and choose a preset and its matching CFS slot. Keep the purge chute clear and supervise the calibration. Adaptive PA on the printed tower also needs a clear plate; in the purge chute (the default) it does not.
 3. Review the result and choose **Apply to filament preset**. If Orca requests it, assign that preset to the plate first. Save it in Orca to retain the result and re-slice to use it.
 
 Auto Calibrations reads the active Orca printer preset and requires the K2 to report the same nozzle diameter. It accepts **0.4 mm** and **0.6 mm** with CFS unit 1. Reports record the diameter used. The companion uses the stock CFS load, wipe, and purge routines. After a reboot or Klipper restart, the first stock homing often reports `key22`: the sensorless Y homing finds the stop at full speed, then misses the slower second touch. The companion retries `G28` once in that case. If homing still fails, home from the touchscreen.
@@ -46,6 +46,17 @@ Flow peaks are in mm³/s. Score pairs list **speedup / slowdown**, with lower sc
 | Nov 20, 0.6 mm ABS 1D at 280 °C, [both walls capped by the filament preset](../K2-Stock-KAMP-F021/stock-pa-adapter/abs_d_short164524_direct_summary.json) | 18.00 / 18.00 | 0.0420 | 0.0865 / 0.0851 | 0.1066 / 0.0900 |
 
 The 0.6 mm run used all three refinement stages, down to **0.0005**. Its two bands used different transition sizes at the same capped peak flow.
+
+## Chute Adaptive PA
+
+**Adaptive PA measures in** sets where Auto Adaptive PA and Max Flow then Auto Adaptive PA measure. **Purge chute** is the default. It takes the same feature loops from the active process preset as the tower, but measures in the purge chute, with no bed heating and no printing.
+
+- **Acceleration is left out.** A chute ramp test on PETG (slot 1B, 240 °C, 0.4 mm nozzle) slowed the flow ramp to match 1,000, 5,000 and 12,000 mm/s² lines and compared it with the instant stroke. At 20 mm³/s the best PA stayed at 0.061–0.066 at every ramp except 1,000 mm/s², whose curve was flat from 0.065 to 0.085. At 12 mm³/s it rose to 0.075–0.085+ with no ramp trend. The chute PA follows the flow, not the acceleration. The test is [run_chute_ramp_test.py](../K2-Stock-KAMP-F021/stock-pa-adapter/run_chute_ramp_test.py).
+- **One search per flow.** Loop flows within 2.5 mm³/s share one search at their mean flow. Flows are raised to at least 6 mm³/s, which still gives a scorable pressure step, and capped at the slot’s Auto PA peak limit. Each search uses the normal chute stroke (slow → peak → slow at 55 %) and the tower’s search steps. It starts at the preset PA, then tests ±0.005 and ±0.010 and widens in 0.005 steps while the best value sits at the edge. It refines at ±0.0025 and ±0.0005 and keeps to 0.0100–0.1500. Every candidate is stroked twice, and the stock nozzle wipe runs after every second stroke.
+- **Every loop at a flow takes that flow’s PA.** The Orca model rows are written exactly as for the tower (PA, the loop’s own flow, its acceleration), so Orca still has two flows per acceleration. The result lists the chute flow behind each row.
+- **Repeatability.** Chute results for one condition varied by about ±0.006 between days (0.053 and 0.065 at 20 mm³/s), which is larger than any acceleration effect found.
+
+The report is saved as `<material>_<slot>_short<time>_chute_adaptive_summary.json`. [Runner](../K2-Stock-KAMP-F021/stock-pa-adapter/run_chute_adaptive_pa.py)
 
 ## Printed Adaptive PA
 
@@ -119,7 +130,7 @@ Mesh 71.4–188.6 × 62.0–188.6 mm, 9 × 9 probes. Compare these values with t
 
 ### TODO: confirm tower PA against a printed part
 
-Tower and chute results disagree on the outer wall. ABS 1C at 250 °C: chute 0.037 (twice), tower 0.047–0.052. PETG 1C at 240 °C: chute 0.052, tower 0.077–0.079 once the search could reach higher values. The tower values are the working reference for now. To confirm them, print the same outer walls with the bowl profile at the chute value and at the tower value, and compare corners and seams.
+Tower and chute results disagree on the outer wall. ABS 1C at 250 °C: chute 0.037 (twice), tower 0.047–0.052. PETG 1C at 240 °C: chute 0.052, tower 0.077–0.079 once the search could reach higher values. The tower values were the working reference. A PETG limón Cali Dragon print then showed better seams at the chute value, which led to Chute Adaptive PA (above); corners are still to be compared. To confirm them, print the same outer walls with the bowl profile at the chute value and at the tower value, and compare corners and seams.
 
 ### TODO: try a simpler tower shape
 

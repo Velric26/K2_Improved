@@ -58,8 +58,14 @@ PAGE = """<!doctype html>
   <div class="actions">
     <button type="button" id="flow">Auto Max Flow<small>Purge chute</small></button>
     <button type="button" id="pa">Auto PA<small>Purge chute</small></button>
-    <button type="button" id="adaptive">Auto Adaptive PA<small>Prints a tower</small></button>
-    <button type="button" id="both" class="wide">Max Flow, then Auto Adaptive PA<small>Measures Max Flow in the chute, then prints the tower with flows capped at it</small></button>
+    <button type="button" id="adaptive">Auto Adaptive PA<small id="adaptive-where">Purge chute</small></button>
+    <button type="button" id="both" class="wide">Max Flow, then Auto Adaptive PA<small id="both-where">Measures Max Flow, then Adaptive PA with flows capped at it, all in the purge chute</small></button>
+  </div>
+  <div class="fields">
+    <label>Adaptive PA measures in<select id="source">
+      <option value="chute">Purge chute · one PA per loop flow</option>
+      <option value="tower">Printed tower · each loop's flow and acceleration</option>
+    </select></label>
   </div>
   <div class="tools">
     <button type="button" id="refresh">Refresh presets and slots</button>
@@ -106,6 +112,12 @@ PAGE = """<!doctype html>
     el('pa').disabled = !ready;
     el('adaptive').disabled = !ready || !state.adaptive_supported;
     el('both').disabled = !flow || !state.adaptive_supported;
+    el('source').disabled = state.busy;
+    const chute = el('source').value === 'chute';
+    el('adaptive-where').textContent = chute ? 'Purge chute' : 'Prints a tower';
+    el('both-where').textContent = chute
+      ? 'Measures Max Flow, then Adaptive PA with flows capped at it, all in the purge chute'
+      : 'Measures Max Flow in the chute, then prints the tower with flows capped at it';
     el('preset').disabled = state.busy || !state.profiles.length;
     el('slot').disabled = state.busy || !preset || Boolean(preset.issue);
     el('refresh').disabled = state.busy;
@@ -114,10 +126,11 @@ PAGE = """<!doctype html>
   }
   el('preset').onchange = () => updateSlots('');
   el('slot').onchange = updateButtons;
+  el('source').onchange = updateButtons;
   for (const [id, mode] of Object.entries({flow:'max_flow', pa:'pressure_advance',
                                            adaptive:'adaptive_pa', both:'flow_then_pa'})) {
     el(id).onclick = () => {
-      send('start', {mode, preset:el('preset').value, slot:el('slot').value});
+      send('start', {mode, preset:el('preset').value, slot:el('slot').value, source:el('source').value});
     };
   }
   for (const type of ['refresh','cancel','apply']) el(type).onclick = () => send(type);
@@ -433,9 +446,11 @@ def selected_nozzle(bundle, printer=None):
     return float(scalar(preset.config_value("nozzle_diameter")))
 
 
-def request_for(mode, profile, slot, printer, nozzle, outer, inner, *, loops=None):
+def request_for(mode, profile, slot, printer, nozzle, outer, inner, *, loops=None, source="tower"):
     if mode not in MODES:
         raise ValueError("Choose a calibration.")
+    if source not in ("tower", "chute"):
+        raise ValueError("Choose where Adaptive PA measures.")
     if slot["material"] != profile["material"]:
         raise ValueError("The CFS material needs to match the filament preset.")
     if mode in ("max_flow", "flow_then_pa") and not slot["max_flow"]:
@@ -453,7 +468,7 @@ def request_for(mode, profile, slot, printer, nozzle, outer, inner, *, loops=Non
                              f"at {profile['temperature']} °C for {profile['material']} in CFS {slot['slot']}.")
         payload.update(reader="continuous", max_flow_mm3_s=peak)
     elif mode in ("adaptive_pa", "flow_then_pa"):
-        payload.update(loops=loops, pa_seed=float(profile["pa"]))
+        payload.update(loops=loops, pa_seed=float(profile["pa"]), source=source)
     return payload
 
 
@@ -466,6 +481,8 @@ def describe_adaptive(result):
                  f"target {point['flow']:.4g} mm³/s")
         if point.get("observed_flow") is not None:
             label += f" · recorded {point['observed_flow']:.4g} mm³/s"
+        if point.get("chute_flow") is not None:
+            label += f" · chute {point['chute_flow']:.4g} mm³/s"
         if point["pa"] is None:
             lines.append(f"{label} · no PA ({point.get('reason', 'no bracketed PA')})")
             continue
@@ -631,7 +648,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
             self.publish(busy=False, printer=None, slots=[], calibration_supported=False,
                          status=f"Could not read the K2. {error}")
 
-    def start(self, mode, name, address):
+    def start(self, mode, name, address, source="tower"):
         if not self.health:
             raise RuntimeError("Connect the K2 companion and refresh the slots.")
         slot = next((s for s in self.state["slots"] if s["slot"] == address), None)
@@ -651,12 +668,16 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
         elif mode == "flow_then_pa":
             # The measured Max Flow caps these targets once step 1 finishes.
             loops, notes = tower_loops(bundle, nozzle, slot["pa_peak_limit_mm3_s"])
-        payload = request_for(mode, profile, slot, self.health["printer"], nozzle, outer, inner, loops=loops)
+        chute = source == "chute" and mode in ("adaptive_pa", "flow_then_pa")
+        if chute and not self.health.get("chute_adaptive_pa"):
+            raise RuntimeError("Restart the K2 companion with the chute Adaptive PA update.")
+        payload = request_for(mode, profile, slot, self.health["printer"], nozzle, outer, inner, loops=loops,
+                              source=source)
         # Printer retraction, overridden by the filament where it does, for every calibration. It stays out of
         # the profile, which Apply compares against the preset to confirm nothing changed.
         payload.update(tower_print_settings(bundle, preset)[0])
         text = (f"{MODES[mode]} · {profile['name']} · CFS {address} · {nozzle:g} mm nozzle\n\n"
-                + ("Keep the purge chute clear" if mode == "max_flow" else "Clear the build plate and purge chute")
+                + ("Keep the purge chute clear" if mode == "max_flow" or chute else "Clear the build plate and purge chute")
                 + " and stay by the printer. "
                 + f"The nozzle will heat to {profile['temperature']} °C and the toolhead will move.")
         if mode == "pressure_advance":
@@ -665,7 +686,17 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
             payload.update(coupon_settings(bundle, preset))
             if mode == "flow_then_pa":
                 text += ("\n\nStep 1 measures Max Flow. Step 2 then runs Auto Adaptive PA with the loop flow targets "
-                         "capped at the measured Max Flow. Keep the purge chute and build area clear throughout both tests.")
+                         "capped at the measured Max Flow."
+                         + ("" if chute else " Keep the purge chute and build area clear throughout both tests."))
+        if mode in ("adaptive_pa", "flow_then_pa") and chute:
+            text += ("\n\nAdaptive PA is measured in the purge chute: one PA search per distinct loop flow, with "
+                     "the stock nozzle wipe between strokes. Acceleration does not change the chute PA, so every "
+                     "loop at a flow takes that flow's PA. No bed heating or printing.")
+            for feature, target in loops.items():
+                text += f"\n{LOOP_LABELS[feature]}: {target['flow']:.4g} mm³/s, {target['acceleration']:.4g} mm/s²"
+            for note in notes:
+                text += f"\n{note}"
+        elif mode in ("adaptive_pa", "flow_then_pa"):
             text += ("\n\nThe printer runs its normal START_PRINT, as for a print of this filament: bed "
                      f"{payload['bed_temperature_c']} °C, homing, a bed mesh around the tower and brim, and a nozzle wipe.")
             if payload["chamber_temperature_c"]:
@@ -780,7 +811,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
             if action == "refresh":
                 self.refresh()
             elif action == "start":
-                self.start(message["mode"], message["preset"], message["slot"])
+                self.start(message["mode"], message["preset"], message["slot"], message.get("source", "tower"))
             elif action == "apply" and self.apply_result:
                 self.apply()
         except (RuntimeError, ValueError, KeyError, TypeError, IndexError) as error:
