@@ -3,6 +3,7 @@
 import argparse
 import atexit
 import faulthandler
+import hashlib
 import json
 import math
 import signal
@@ -18,18 +19,29 @@ from uuid import uuid4
 
 from run_chute_adaptive_pa import grid as loop_grid, measure as measure_chute, retraction
 from run_direct_pa_refinement import measure as measure_direct, rank as rank_direct
-from run_max_flow import COMMAND as CURRENT_FLOW_COMMAND, HOST_LIMITS, MIN_FLOW, SLOT_SUPPORT, MaxFlowRun, probe_ceiling
+from run_max_flow import MaxFlowRun, probe_ceiling
 from materials import CFS_MATERIALS, MATERIAL_TYPES
-from run_short_pa_sweep import MOTION, SENSOR, Sweep, limit_command, motion_limits, preset_flows, require_nozzle
+from run_short_pa_sweep import (MOTION, SENSOR, Sweep, limit_command, motion_limits, preset_flows, require_adapter,
+                                require_nozzle)
 
 PA_PEAK_LIMIT = 24
-EXTENDED_PA_SUPPORT = "measured Max Flow peak"  # Capability advertised by the installed adapter.
+# Raise when the plugin and companion must change together; the plugin requires the same number.
+API_VERSION = 1
 NOZZLE_RANGE_C = (150, 300)  # Hardware sanity bounds. Orca enforces the filament preset range.
 SUPPORTED_NOZZLES_MM = (0.4, 0.6)
 
 
 class Cancelled(RuntimeError):
     pass
+
+
+def build_id(folder=Path(__file__).resolve().parent):
+    """Hash of the companion code on disk; the launcher restarts a companion whose build differs."""
+    digest = hashlib.sha256()
+    for path in sorted(folder.glob("*.py")):
+        if not path.name.startswith("test_"):
+            digest.update(path.name.encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()[:12]
 
 
 def pa_peak_limit(slot, material, temperature, nozzle_mm):
@@ -225,33 +237,13 @@ def run_calibration(host, output, request, cancel, update):
     state = sweep.status()
     ext = state["extruder"]
     require_nozzle(state, nozzle_mm)
+    require_adapter(state)
     if not sweep.idle(state) or ext["target"] != 0 or state["heater_bed"]["target"] != 0:
         raise RuntimeError("The K2 must be idle with the hotend and bed heaters off.")
     if adaptive:
-        commands = sweep.read("/printer/gcode/help")["result"]
-        if ("STOCK_PA_CAPTURE" not in commands
-                or HOST_LIMITS not in commands.get("STOCK_PA_DIRECT_STROKE", "")):
-            raise RuntimeError("Adaptive PA needs the printer's continuous Auto PA adapter (STOCK_PA_DIRECT_STROKE).")
         peak_limit = pa_peak_limit(slot, material, sweep.temperature, nozzle_mm)
         conditions = loop_grid(request)
-    elif direct or find_max_flow:
-        commands = sweep.read("/printer/gcode/help")["result"]
-        command = CURRENT_FLOW_COMMAND if find_max_flow else "STOCK_PA_DIRECT_PA_STROKE"
-        if command not in commands or "STOCK_PA_CAPTURE" not in commands:
-            feature = "Auto Max Flow" if find_max_flow else "Auto PA"
-            raise RuntimeError(f"The printer needs the continuous {feature} adapter ({command}).")
-        if find_max_flow and f"minimum {MIN_FLOW} mm3/s" not in commands[command]:
-            raise RuntimeError("Update the printer's Auto Max Flow adapter to enable below-threshold probes.")
-        if find_max_flow and SLOT_SUPPORT not in commands[command]:
-            raise RuntimeError("Update the printer's Auto Max Flow adapter for the current CFS slot support.")
-        flow_command = commands[command] if find_max_flow else commands.get("STOCK_PA_DIRECT_STROKE", "")
-        if HOST_LIMITS not in flow_command:
-            raise RuntimeError("Update the printer adapter. Calibration limits now come from the PC companion.")
-        if extended_stroke:
-            stroke = commands.get("STOCK_PA_DIRECT_STROKE", "")
-            if EXTENDED_PA_SUPPORT not in stroke:
-                raise RuntimeError(f"The printer adapter must support Auto PA above {PA_PEAK_LIMIT:g} mm³/s.")
-    elif not state["k2_stock_pa_capture"]:
+    elif not (direct or find_max_flow or state["k2_stock_pa_capture"].get("samples")):
         raise RuntimeError("The stock pressure adapter has no capture yet.")
     if direct or adaptive:
         original_limits = motion_limits(state)
@@ -426,7 +418,8 @@ def run_job(host, output, request, cancel, update):
 
 def calibration_setup(host, output):
     status = Sweep(host, output, "slots", "A").read(
-        "/printer/objects/query?box&extruder=nozzle_diameter")["result"]["status"]
+        "/printer/objects/query?box&extruder=nozzle_diameter&k2_stock_pa_capture=adapter_version")["result"]["status"]
+    require_adapter(status)
     box = status["box"]
     nozzle_mm = status["extruder"]["nozzle_diameter"]
     if box["state"] != "connect":
@@ -455,10 +448,23 @@ class CalibrationServer(ThreadingHTTPServer):
         self.jobs = {}
         self.active_id = None
         self.cancel = threading.Event()
+        self.build = build_id()
+        self.closing = False
+
+    def stop_if_idle(self):
+        """Stop serving unless a calibration runs; no new calibration can start once this returns True."""
+        with self.lock:
+            if self.active_id is not None:
+                return False
+            self.closing = True
+        threading.Thread(target=self.shutdown, daemon=True).start()
+        return True
 
     def start_calibration(self, payload):
         check_request(payload, urlsplit(self.host).hostname)
         with self.lock:
+            if self.closing:
+                raise RuntimeError("The companion is restarting. Refresh in Orca and try again.")
             if self.active_id is not None:
                 raise RuntimeError("A calibration is already running.")
             self.cancel.clear()
@@ -506,6 +512,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        if self.path == "/shutdown":
+            if self.headers.get("Origin"):
+                self.reply(403, {"message": "Only the launcher stops the companion."})
+            elif self.server.stop_if_idle():
+                self.reply(200, {"message": "Stopping."})
+            else:
+                self.reply(409, {"message": "A calibration is running."})
+            return
         if self.path != "/calibrations":
             self.reply(404, {"message": "Unknown calibration endpoint."})
             return
@@ -543,21 +557,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
+            with self.server.lock:
+                busy = self.server.active_id is not None
             self.reply(200, {"service": "k2-auto-pa", "printer": urlsplit(self.server.host).hostname,
-                             "preset_flow": True, "outer_wall_flow": True, "direct_pa_refinement": True,
-                             "pa_timing": True,
-                             "max_flow_calibration": True, "adaptive_current_max_flow": True,
-                             "bracketed_current_max_flow": True, "combined_calibration": True,
-                             "combined_pa_measured_peak": True,
-                             "standalone_pa_uses_preset_flow": True,
-                             "standalone_pa_uses_wall_flows": True,
-                             "standalone_pa_outer_wall_only": True,
-                             "adaptive_pa": True,
-                             "profile_temperature_range": True,
-                             "max_flow_then_adaptive_pa": True, "real_feature_loops": True,
-                             "chute_adaptive_pa": True,
-                             "supported_nozzles_mm": SUPPORTED_NOZZLES_MM,
-                             "pa_peak_limit_mm3_s": PA_PEAK_LIMIT})
+                             "api": API_VERSION, "build": self.server.build, "busy": busy,
+                             "supported_nozzles_mm": SUPPORTED_NOZZLES_MM})
             return
         if self.path == "/slots":
             try:
@@ -616,10 +620,16 @@ def log_lifecycle(interval=60, log=lambda text: print(text, file=sys.stderr, flu
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", required=True, help="Moonraker URL for the stock K2.")
+    parser.add_argument("--host", help="Moonraker URL for the stock K2.")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parent)
+    parser.add_argument("--build", action="store_true", help="Print the build of the code on disk and exit.")
     args = parser.parse_args()
+    if args.build:
+        print(build_id())
+        return
+    if not args.host:
+        parser.error("--host is required")
     args.output.mkdir(parents=True, exist_ok=True)
     with CalibrationServer(args.port, args.host, args.output) as server:
         print(f"Orca Auto PA listening on 127.0.0.1:{args.port}", flush=True)

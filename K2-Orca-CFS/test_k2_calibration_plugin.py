@@ -3,6 +3,7 @@
 import sys
 import types
 import unittest
+from pathlib import Path
 
 orca = types.ModuleType("orca")
 orca.script = types.SimpleNamespace(ScriptPluginCapabilityBase=object)
@@ -107,6 +108,33 @@ class DescribeTest(unittest.TestCase):
                              "pa_message": "Adaptive PA was skipped."}, {})
         self.assertTrue(text.endswith("Adaptive PA was skipped."))
         self.assertEqual(list(changes), ["filament_max_volumetric_speed"])
+
+
+class HealthTest(unittest.TestCase):
+    def read_slots(self, api):
+        replies = {"/health": {"printer": "192.0.2.118", "supported_nozzles_mm": [.4, .6]},
+                   "/slots": {"slots": [SLOT], "nozzle_mm": .4}}
+        if api is not None:
+            replies["/health"]["api"] = api
+        capability = plugin.AutoCalibrations()
+        published = []
+        capability.publish = lambda **changes: published.append(changes)
+        original = plugin.companion
+        plugin.companion = lambda method, endpoint, payload=None: replies[endpoint]
+        try:
+            capability.read_slots(.4, True)
+        finally:
+            plugin.companion = original
+        return published[-1]
+
+    def test_the_companion_api_must_match_the_plugin(self):
+        self.assertTrue(self.read_slots(plugin.REQUIRES_API)["calibration_supported"])
+        self.assertIn("companion is older", self.read_slots(None)["status"])
+        self.assertIn("older K2 Calibration plugin", self.read_slots(plugin.REQUIRES_API + 1)["status"])
+
+    def test_plugin_and_companion_declare_the_same_api(self):
+        source = Path(__file__).resolve().parents[1] / "K2-Stock-KAMP-F021/stock-pa-adapter/orca_auto_pa.py"
+        self.assertIn(f"API_VERSION = {plugin.REQUIRES_API}", source.read_text(encoding="utf-8").splitlines())
 
 
 class PollingTest(unittest.TestCase):

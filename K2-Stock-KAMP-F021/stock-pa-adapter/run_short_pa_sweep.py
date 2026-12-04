@@ -20,6 +20,8 @@ STATE = (
     "&filament_switch_sensor%20filament_sensor=filament_detected"
     "&box=state,enable,filament,map,T1&k2_stock_pa_capture"
 )
+# The printer extras version this code drives; k2_stock_pa_capture.py reports its own in get_status().
+ADAPTER_VERSION = 1
 SENSOR = "filament_switch_sensor filament_sensor"
 CLOSE_SCORE = 0.020
 PA_STEP = 10  # In thousandths of a second.
@@ -40,6 +42,14 @@ def motion_limits(state):
 def limit_command(limits):
     accel, accel_to_decel = limits
     return f"SET_VELOCITY_LIMIT ACCEL={accel:.12g} ACCEL_TO_DECEL={accel_to_decel:.12g}"
+
+
+def require_adapter(status):
+    """Stop unless the printer runs the extras version this companion was written for."""
+    installed = (status.get("k2_stock_pa_capture") or {}).get("adapter_version", 0)
+    if installed != ADAPTER_VERSION:
+        raise RuntimeError(f"The printer adapter is version {installed}, but this companion needs version "
+                           f"{ADAPTER_VERSION}. Copy the stock-pa-adapter extras to the printer and power-cycle it.")
 
 
 def require_nozzle(status, expected):
@@ -325,7 +335,7 @@ class Sweep:
         expected_target = self.temperature if preheated else 0
         require_nozzle(state, nozzle_mm)
         if (not self.idle(state) or ext["target"] != expected_target
-                or state["heater_bed"]["target"] != 0 or not state["k2_stock_pa_capture"]):
+                or state["heater_bed"]["target"] != 0 or not state["k2_stock_pa_capture"].get("samples")):
             raise RuntimeError("The printer or heaters are not in the expected calibration state.")
         self.check_filament(state)
         self.check_position(state)

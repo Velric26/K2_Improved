@@ -12,7 +12,7 @@ from run_short_pa_sweep import Sweep
 def status(codes):
     letters = "ABCD"
     return {"result": {"status": {
-        "extruder": {"nozzle_diameter": 0.6},
+        "extruder": {"nozzle_diameter": 0.6}, "k2_stock_pa_capture": {"adapter_version": 1},
         "box": {"state": "connect", "map": {f"T1{x}": f"T1{x}" for x in letters},
                 "T1": {"filament": "None", "material_type": list(codes)}}}}}
 
@@ -23,6 +23,13 @@ class MaterialCodeTests(unittest.TestCase):
             slots = orca_auto_pa.calibration_setup("http://192.0.2.10:7125", Path("."))["slots"]
         self.assertEqual([(s["slot"], s["material"]) for s in slots],
                          [("1A", "PETG"), ("1B", "PETG"), ("1C", "ABS"), ("1D", "ABS")])
+
+    def test_slots_need_the_matching_printer_adapter(self):
+        old = status(("000003", "000003", "007001", "000004"))
+        del old["result"]["status"]["k2_stock_pa_capture"]
+        with patch.object(Sweep, "read", return_value=old):
+            with self.assertRaisesRegex(RuntimeError, "adapter is version 0, but this companion needs version 1"):
+                orca_auto_pa.calibration_setup("http://192.0.2.10:7125", Path("."))
 
     def test_unknown_code_is_still_skipped(self):
         with patch.object(Sweep, "read", return_value=status(("000003", "000003", "009999", "000004"))):

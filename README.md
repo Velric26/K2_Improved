@@ -23,6 +23,14 @@ To start the companion automatically, run `.\K2-Orca-CFS\Install-K2-Companion-Au
 
 Calibration constants (material codes, flow ceilings and test plans) live only in the PC companion. The printer adapter checks hardware bounds: the 150–300 °C nozzle range and the live extruder limits.
 
+Each part checks one version number:
+
+- **Plugin and companion:** the companion’s `/health` reports its `api` version and a `build` hash of its code. The plugin requires the same API version (`REQUIRES_API`).
+- **Companion and printer adapter:** the adapter reports `adapter_version` in its `k2_stock_pa_capture` status. The companion requires the version it was written for (`ADAPTER_VERSION` in `run_short_pa_sweep.py`).
+- **Launcher:** it restarts an idle companion whose build differs from the code on disk. A busy companion keeps running until its calibration ends.
+
+Raise the matching number when a change needs both sides; the tests fail while the two copies differ.
+
 Auto Max Flow predicts where the extruder current crosses its cutoff with one formula per material, `Iq = a + b0 · (0.4 / nozzle)^n · e^(−k·(T − 250)/10) · flow`. Each finished run updates the fit in `%LOCALAPPDATA%\K2AutoPA\reports\flow_model.json`, which stores running sums rather than points. Without data for a material, the search measures two flows and extrapolates.
 
 To run the archived-run replay and companion tests offline, use the repository’s adapter folder.

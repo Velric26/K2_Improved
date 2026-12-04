@@ -81,13 +81,10 @@ class CompanionTest(unittest.TestCase):
                    "max_flow_mm3_s": 26, "pa_seed": .053, "loops": loops, "layer_height_mm": .28,
                    "first_layer_height_mm": .2, "bed_temperature_c": 70}
         state = {"extruder": {"target": 0, "nozzle_diameter": .4, "pressure_advance": .04, "smooth_time": .04},
-                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"samples": 700},
+                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"samples": 700, "adapter_version": 1},
                  "toolhead": {"homed_axes": "xyz", "max_accel": 20000, "max_accel_to_decel": 10000}}
 
         def read(route, body=None):
-            if route == "/printer/gcode/help":
-                return {"result": {"STOCK_PA_CAPTURE": "",
-                                   "STOCK_PA_DIRECT_STROKE": "bounded stroke (host-defined limits)"}}
             self.assertEqual(route, "/printer/objects/query?configfile=settings")
             return {"result": {"status": {"configfile": {"settings": {"extruder": {"filament_diameter": 1.75}}}}}}
 

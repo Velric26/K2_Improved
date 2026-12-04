@@ -19,6 +19,8 @@ import orca
 
 
 COMPANION_PORT = 8766
+# The companion API this plugin speaks (API_VERSION in orca_auto_pa.py).
+REQUIRES_API = 1
 MODES = {"max_flow": "Auto Max Flow", "pressure_advance": "Auto PA",
          "flow_then_pa": "Max Flow then Auto Adaptive PA", "adaptive_pa": "Auto Adaptive PA"}
 
@@ -104,8 +106,8 @@ PAGE = """<!doctype html>
     const flow = ready && slot.max_flow;
     el('flow').disabled = !flow;
     el('pa').disabled = !ready;
-    el('adaptive').disabled = !ready || !state.adaptive_supported;
-    el('both').disabled = !flow || !state.adaptive_supported;
+    el('adaptive').disabled = !ready;
+    el('both').disabled = !flow;
     el('preset').disabled = state.busy || !state.profiles.length;
     el('slot').disabled = state.busy || !preset || Boolean(preset.issue);
     el('refresh').disabled = state.busy;
@@ -519,16 +521,14 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
     def read_slots(self, nozzle, has_profiles):
         try:
             health = companion("GET", "/health")
-            if not health.get("combined_calibration"):
-                raise RuntimeError("Restart the K2 companion with the combined-calibration update.")
-            if (not health.get("profile_temperature_range") or not health.get("max_flow_then_adaptive_pa")
-                    or not health.get("real_feature_loops")):
-                raise RuntimeError("Restart the K2 companion with the Adaptive PA combination update.")
-            if not health.get("standalone_pa_outer_wall_only"):
-                raise RuntimeError("Restart the K2 companion with the outer-wall PA update.")
-            sizes = health.get("supported_nozzles_mm")
-            if not sizes:
-                raise RuntimeError("Restart the K2 companion with the nozzle-detection update.")
+            api = health.get("api", 0)
+            if api < REQUIRES_API:
+                raise RuntimeError("The K2 companion is older than this plugin. "
+                                   "Run Start-K2-AutoPA-Orca.cmd to restart it, then refresh.")
+            if api > REQUIRES_API:
+                raise RuntimeError("Orca has an older K2 Calibration plugin than the companion. "
+                                   "Run Start-K2-AutoPA-Orca.cmd to update it, then restart Orca.")
+            sizes = health["supported_nozzles_mm"]
             setup = companion("GET", "/slots")
             reported = setup["nozzle_mm"]
             matches = math.isclose(nozzle, reported, rel_tol=0, abs_tol=1e-6)
@@ -545,8 +545,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
                 status = "Select a filament preset and its matching CFS slot."
             self.health = health
             self.publish(busy=False, printer=health["printer"], slots=setup["slots"], status=status,
-                         calibration_supported=supported, adaptive_supported=bool(
-                             health.get("chute_adaptive_pa")))
+                         calibration_supported=supported)
         except ConnectionRefusedError:
             self.health = {}
             self.publish(busy=False, printer=None, slots=[], calibration_supported=False,

@@ -50,7 +50,43 @@ function Get-Calibrator {
     }
 }
 
+function Stop-StaleCompanion($health) {
+    # Returns $true once the old companion has exited. A running calibration keeps it alive.
+    if ($null -ne $health.api) {
+        try {
+            Invoke-RestMethod 'http://127.0.0.1:8766/shutdown' -Method Post -TimeoutSec 5 | Out-Null
+        } catch {
+            return $false
+        }
+    } else {
+        # Companions from before the version contract have no /shutdown. Every calibration heats the nozzle.
+        try {
+            $status = (Invoke-RestMethod "$moonraker/printer/objects/query?extruder=target" -TimeoutSec 5).result.status
+        } catch {
+            return $false
+        }
+        $listener = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 8766 -State Listen `
+            -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($status.extruder.target -ne 0 -or !$listener) { return $false }
+        Stop-Process -Id $listener.OwningProcess -Force
+    }
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        if (!(Get-Calibrator)) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
+}
+
+# The build is a hash of the companion code on disk. Replace a companion still running older code.
+$build = (& $python $helper --build | Out-String).Trim()
 $health = Get-Calibrator
+if ($health -and $health.service -eq 'k2-auto-pa' -and $health.build -ne $build) {
+    if (Stop-StaleCompanion $health) {
+        $health = $null
+    } else {
+        Write-Warning 'The running K2 companion has older code but is busy. Run this launcher again after the calibration.'
+    }
+}
 if (!$health) {
     $logRoot = Join-Path $env:LOCALAPPDATA 'K2AutoPA'
     New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
@@ -78,11 +114,6 @@ if ($health.service -ne 'k2-auto-pa') {
 }
 if ($health.printer -ne $PrinterAddress) {
     throw 'The running companion points to a different printer. Close it before launching for this address.'
-}
-if (!$health.combined_calibration -or !$health.standalone_pa_outer_wall_only -or
-    !$health.chute_adaptive_pa -or !$health.supported_nozzles_mm -or
-    !$health.profile_temperature_range -or !$health.max_flow_then_adaptive_pa) {
-    throw 'The running K2 companion predates the plugin. Restart it and run this launcher again.'
 }
 
 if ($CompanionOnly) {

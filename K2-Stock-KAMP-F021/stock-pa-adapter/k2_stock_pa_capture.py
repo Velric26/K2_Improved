@@ -12,6 +12,8 @@ from .k2_stock_pa_zip import unzip_data
 
 
 PRESSURE_REPLY = "resault_prtouch_pres"
+# Raise with any change to these extras; the PC companion requires the same number.
+ADAPTER_VERSION = 1
 
 
 class StockPressureCapture:
@@ -26,7 +28,7 @@ class StockPressureCapture:
         self.direct = StockDirectPressure(self.printer)
 
     def get_status(self, _eventtime):
-        return self.last
+        return dict(self.last, adapter_version=ADAPTER_VERSION)
 
     def cmd_CAPTURE(self, gcmd):
         count = gcmd.get_int("WINDOWS", 1, minval=1, maxval=64)

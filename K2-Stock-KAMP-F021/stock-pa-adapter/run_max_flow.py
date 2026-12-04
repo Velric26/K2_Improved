@@ -11,7 +11,6 @@ from run_short_pa_sweep import download_capture
 
 
 COMMAND = "STOCK_PA_DIRECT_CURRENT_FLOW"
-SLOT_SUPPORT = "all CFS slots"
 START_FLOW = 15
 MIN_FLOW = 8
 STEP_SECONDS = 16
@@ -22,8 +21,6 @@ MAX_PROBES = 8
 # search at the material's own limit, so a high ceiling only allows more probes above it.
 CEILINGS = {"ABS": {.4: 40, .6: 48}, "PETG": {.4: 29, .6: 29}}
 DEFAULT_CEILINGS = {.4: 40, .6: 48}
-# Capability text the printer adapter advertises once it takes its flow limits from this companion.
-HOST_LIMITS = "host-defined limits"
 # Without a model, the second probe goes this far above the first so the line has a usable span.
 NO_MODEL_STEP = 10
 MIN_FIT_SPREAD = 5

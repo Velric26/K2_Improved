@@ -7,16 +7,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from orca_auto_pa import EXTENDED_PA_SUPPORT, check_request, run_calibration, run_job
-from run_max_flow import COMMAND, HOST_LIMITS, MAX_PROBES, MIN_FLOW, SLOT_SUPPORT, STEP_SECONDS, MaxFlowRun, probe_ceiling, search_current
+from orca_auto_pa import check_request, run_calibration, run_job
+from run_max_flow import COMMAND, MAX_PROBES, MIN_FLOW, STEP_SECONDS, MaxFlowRun, probe_ceiling, search_current
 
 
 EXTRUDER = {"filament_diameter": 1.75, "max_extrude_only_velocity": 212.86,
             "max_extrude_only_distance": 1000}
 PAYLOAD = {"printer": "192.0.2.118", "slot": "1D", "material": "ABS", "temperature_c": 280,
            "nozzle_mm": .4, "kind": "max_flow", "max_flow_mm3_s": 31, "filament_diameter_mm": 1.75}
-COMMANDS = {COMMAND: f"Capture one step in {SLOT_SUPPORT} (minimum {MIN_FLOW} mm3/s, {HOST_LIMITS})",
-            "STOCK_PA_CAPTURE": ""}
+ADAPTER = {"adapter_version": 1}
 
 
 def capture(flows, iq):
@@ -147,16 +146,16 @@ class MaxFlowTest(unittest.TestCase):
 
     def test_helper_restores_pa_and_checks_stock_reader_without_publishing(self):
         state = {"extruder": {"target": 0, "nozzle_diameter": .4, "pressure_advance": .038, "smooth_time": .038},
-                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": {},
+                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": ADAPTER,
                  "toolhead": {"homed_axes": "xyz"}}
         host = f"http://{PAYLOAD['printer']}:7125"
         settings = {"result": {"status": {"configfile": {"settings": {"extruder": EXTRUDER}}}}}
         with patch("orca_auto_pa.Sweep") as factory, patch("orca_auto_pa.prepare_slot") as prepare, \
                 patch("orca_auto_pa.MaxFlowRun") as max_flow:
             sweep = factory.return_value
-            sweep.status.side_effect = [state, state, state, dict(state, k2_stock_pa_capture={"samples": 22})]
+            sweep.status.side_effect = [state, state, state, dict(state, k2_stock_pa_capture={**ADAPTER, "samples": 22})]
             sweep.temperature = 280
-            sweep.read.side_effect = [{"result": COMMANDS}, settings]
+            sweep.read.side_effect = [settings]
             max_flow.return_value.started_capture = True
             max_flow.return_value.run.return_value = {"reason": "current_cutoff", "recommended_mm3_s": 32}
             result = run_calibration(host, Path.cwd(), PAYLOAD, threading.Event(), Mock())
@@ -165,7 +164,7 @@ class MaxFlowTest(unittest.TestCase):
             self.assertEqual(sweep.send.call_args_list[-2].args[:3],
                              ("M104 S0", "M400", "SET_PRESSURE_ADVANCE ADVANCE=0.038 SMOOTH_TIME=0.038"))
             self.assertTrue(sweep.send.call_args.args[0].startswith("STOCK_PA_CAPTURE WINDOWS=4"))
-            self.assertEqual(sweep.read.call_count, 2)
+            self.assertEqual(sweep.read.call_count, 1)
             prepare.assert_called_once_with(sweep, state, recover_unassigned=True)
 
     @staticmethod
@@ -199,17 +198,19 @@ class MaxFlowTest(unittest.TestCase):
             self.assertEqual(result["adaptive_pa"], adaptive)
             self.assertEqual(result["pa_state"], "complete")
 
-    def test_max_flow_requires_an_adapter_that_takes_limits_from_the_pc(self):
-        payload = {**PAYLOAD, "nozzle_mm": .6}
-        state = {"extruder": {"target": 0, "nozzle_diameter": .6}, "heater_bed": {"target": 0}}
-        old_adapter = {COMMAND: f"Capture one step in {SLOT_SUPPORT} (minimum {MIN_FLOW} mm3/s)", "STOCK_PA_CAPTURE": ""}
-        with patch("orca_auto_pa.Sweep") as factory:
-            sweep = factory.return_value
-            sweep.status.return_value = state
-            sweep.read.return_value = {"result": old_adapter}
-            with self.assertRaisesRegex(RuntimeError, "Update the printer adapter"):
-                run_calibration(f"http://{PAYLOAD['printer']}:7125", Path.cwd(), payload, threading.Event(), Mock())
-            sweep.send.assert_not_called()
+    def test_every_calibration_requires_the_matching_adapter_version(self):
+        state = {"extruder": {"target": 0, "nozzle_diameter": .4}, "heater_bed": {"target": 0}}
+        payloads = (PAYLOAD, {**PAYLOAD, "kind": "pressure_advance", "reader": "continuous"})
+        for adapter, installed in (({}, 0), ({"samples": 9}, 0), ({"adapter_version": 2}, 2)):
+            for payload in payloads:
+                with self.subTest(adapter=adapter, kind=payload["kind"]), patch("orca_auto_pa.Sweep") as factory:
+                    sweep = factory.return_value
+                    sweep.status.return_value = {**state, "k2_stock_pa_capture": adapter}
+                    with self.assertRaisesRegex(RuntimeError, f"adapter is version {installed}, but"):
+                        run_calibration(f"http://{PAYLOAD['printer']}:7125", Path.cwd(), payload,
+                                        threading.Event(), Mock())
+                    sweep.send.assert_not_called()
+                    sweep.read.assert_not_called()
 
     def test_standalone_pa_accepts_preset_peak_within_adapter_range(self):
         payload = {**PAYLOAD, "slot": "1C", "kind": "pressure_advance", "reader": "continuous",
@@ -240,23 +241,18 @@ class MaxFlowTest(unittest.TestCase):
         self.assertEqual(result["pa_state"], "skipped")
         self.assertIn("single flow", result["pa_message"])
 
-    def test_pa_above_standard_range_checks_adapter_and_motion_limits_before_preparation(self):
+    def test_pa_above_standard_range_checks_motion_limits_before_preparation(self):
         payload = {**PAYLOAD, "kind": "pressure_advance", "reader": "continuous",
                    "max_flow_mm3_s": 33, "lower_flow_mm3_s": 15}
         host = f"http://{payload['printer']}:7125"
-        state = {"extruder": {"target": 0, "nozzle_diameter": .4}, "heater_bed": {"target": 0}}
-        commands = {"STOCK_PA_DIRECT_PA_STROKE": "", "STOCK_PA_CAPTURE": "", "STOCK_PA_DIRECT_STROKE": HOST_LIMITS}
+        state = {"extruder": {"target": 0, "nozzle_diameter": .4}, "heater_bed": {"target": 0},
+                 "k2_stock_pa_capture": ADAPTER}
         with patch("orca_auto_pa.Sweep") as factory, patch("orca_auto_pa.motion_limits"):
             sweep = factory.return_value
             sweep.status.return_value = state
-            sweep.read.return_value = {"result": commands}
-            with self.assertRaisesRegex(RuntimeError, "adapter must support"):
-                run_calibration(host, Path.cwd(), payload, threading.Event(), Mock())
-
             extruder = {**EXTRUDER, "max_extrude_cross_section": 100, "max_extrude_only_velocity": 10}
             settings = {"result": {"status": {"configfile": {"settings": {"extruder": extruder}}}}}
-            commands["STOCK_PA_DIRECT_STROKE"] = f"{EXTENDED_PA_SUPPORT} ({HOST_LIMITS})"
-            sweep.read.side_effect = [{"result": commands}, settings]
+            sweep.read.side_effect = [settings]
             with self.assertRaisesRegex(RuntimeError, "extrusion-only limits"):
                 run_calibration(host, Path.cwd(), payload, threading.Event(), Mock())
             sweep.send.assert_not_called()

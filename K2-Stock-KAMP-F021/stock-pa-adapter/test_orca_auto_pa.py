@@ -10,9 +10,10 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from analyze_sweep import score, score_edges, signed_transition_balance
-from orca_auto_pa import CalibrationServer, Cancelled, check_request, prepare_slot, run_calibration
+from orca_auto_pa import (API_VERSION, CalibrationServer, Cancelled, build_id, check_request, prepare_slot,
+                          run_calibration)
 from run_direct_pa_refinement import measure as measure_direct, rank as rank_direct
-from run_short_pa_sweep import (CALIBRATION_LIMITS, CALIBRATION_SMOOTH, MAX_CAPTURE_ATTEMPTS, MOTION,
+from run_short_pa_sweep import (ADAPTER_VERSION, CALIBRATION_LIMITS, CALIBRATION_SMOOTH, MAX_CAPTURE_ATTEMPTS, MOTION,
                                 SENSOR, Sweep, combine_flows, download_capture, extrusion_moves, limit_command,
                                 preset_flows)
 
@@ -128,6 +129,20 @@ class SweepTest(unittest.TestCase):
         sweep.park_after_purge(parked)
         sweep.send.assert_not_called()
 
+    def test_companion_and_printer_extras_agree_on_the_adapter_version(self):
+        source = (Path(__file__).resolve().parent / "k2_stock_pa_capture.py").read_text(encoding="utf-8")
+        self.assertIn(f"ADAPTER_VERSION = {ADAPTER_VERSION}", source.splitlines())
+
+    def test_build_changes_with_the_companion_code_but_not_the_tests(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "orca_auto_pa.py").write_text("a = 1")
+            first = build_id(folder)
+            (folder / "test_orca_auto_pa.py").write_text("b = 1")
+            self.assertEqual(build_id(folder), first)
+            (folder / "orca_auto_pa.py").write_text("a = 2")
+            self.assertNotEqual(build_id(folder), first)
+
     def test_captures_are_saved_on_the_pc_before_the_printer_copy_is_deleted(self):
         with tempfile.TemporaryDirectory() as folder:
             sweep = Sweep(f"http://{PRINTER}:7125", Path(folder), "t", "D")
@@ -200,7 +215,7 @@ class SweepTest(unittest.TestCase):
             state = {"print_stats": {"state": "standby"}, "virtual_sdcard": {"is_active": False},
                      "pause_resume": {"is_paused": False}, "webhooks": {"state": "ready"},
                      "extruder": {"target": 0, "nozzle_diameter": .4, "pressure_advance": .047, "smooth_time": .038},
-                     "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"windows": 22},
+                     "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"samples": 700, "windows": 22, "adapter_version": 1},
                      "toolhead": {"homed_axes": "xyz", "position": [130, 130, 12, 0],
                                   "max_accel": 5000, "max_accel_to_decel": 100}}
             sweep.status = lambda: state
@@ -425,7 +440,7 @@ class HelperTest(unittest.TestCase):
     def test_inconclusive_or_cancelled_run_does_not_publish(self):
         state = {"extruder": {"target": 0, "nozzle_diameter": 0.4,
                               "pressure_advance": 0.038, "smooth_time": 0.038},
-                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"windows": 22}}
+                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"samples": 700, "windows": 22, "adapter_version": 1}}
         for cancellation in (False, True):
             cancel = threading.Event()
             with self.subTest(cancellation=cancellation), patch("orca_auto_pa.Sweep") as factory, \
@@ -453,7 +468,7 @@ class HelperTest(unittest.TestCase):
     def test_candidate_is_returned_and_published_after_cleanup(self):
         state = {"extruder": {"target": 0, "nozzle_diameter": 0.4,
                               "pressure_advance": 0.038, "smooth_time": 0.038},
-                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"windows": 22}}
+                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"samples": 700, "windows": 22, "adapter_version": 1}}
         with patch("orca_auto_pa.Sweep") as factory, patch("orca_auto_pa.prepare_slot"):
             sweep = factory.return_value
             sweep.status.return_value = state
@@ -488,7 +503,7 @@ class HelperTest(unittest.TestCase):
     def test_preset_flow_is_forwarded_and_firmware_limit_checked_first(self):
         state = {"extruder": {"target": 0, "nozzle_diameter": 0.4,
                               "pressure_advance": 0.038, "smooth_time": 0.038},
-                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"windows": 22}}
+                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"samples": 700, "windows": 22, "adapter_version": 1}}
         config = {"filament_diameter": 1.75, "max_extrude_cross_section": 100}
         settings = {"result": {"status": {"configfile": {"settings": {"extruder": config}}}}}
         request = {**PAYLOAD, "max_flow_mm3_s": 20, "filament_diameter_mm": 1.75, "lower_flow_mm3_s": 15.0832}
@@ -515,13 +530,10 @@ class HelperTest(unittest.TestCase):
         request = {**PAYLOAD, "slot": "1C", "material": "PETG", "temperature_c": 230, "reader": "continuous", "nozzle_mm": .6,
                    "max_flow_mm3_s": 20, "filament_diameter_mm": 1.75}
         state = {"extruder": {"target": 0, "nozzle_diameter": .6, "pressure_advance": .038, "smooth_time": .038},
-                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"samples": 700},
+                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": {"samples": 700, "adapter_version": 1},
                  "toolhead": {"homed_axes": "xyz", "max_accel": 5000, "max_accel_to_decel": 100}}
 
         def read(route, body=None):
-            if route == "/printer/gcode/help":
-                return {"result": {"STOCK_PA_DIRECT_PA_STROKE": "", "STOCK_PA_CAPTURE": "",
-                                   "STOCK_PA_DIRECT_STROKE": "bounded stroke (host-defined limits)"}}
             if route == "/printer/objects/query?configfile=settings":
                 extruder = {"filament_diameter": 1.75, "max_extrude_cross_section": 100}
                 return {"result": {"status": {"configfile": {"settings": {"extruder": extruder}}}}}
@@ -598,26 +610,19 @@ class HelperTest(unittest.TestCase):
                     self.fail(f"Job did not reach {state}.")
 
                 try:
-                    self.assertEqual(request(base.replace("/calibrations", "/health"), "GET"),
-                                     {"service": "k2-auto-pa", "printer": PRINTER, "preset_flow": True,
-                                      "outer_wall_flow": True, "direct_pa_refinement": True,
-                                      "pa_timing": True,
-                                  "max_flow_calibration": True, "adaptive_current_max_flow": True,
-                                  "bracketed_current_max_flow": True, "combined_calibration": True,
-                                  "combined_pa_measured_peak": True,
-                                  "standalone_pa_uses_preset_flow": True,
-                                  "standalone_pa_uses_wall_flows": True,
-                                  "standalone_pa_outer_wall_only": True,
-                                      "adaptive_pa": True,
-                                      "profile_temperature_range": True,
-                                      "max_flow_then_adaptive_pa": True, "real_feature_loops": True,
-                                      "chute_adaptive_pa": True,
-                                  "supported_nozzles_mm": [.4, .6],
-                                  "pa_peak_limit_mm3_s": 24})
+                    health = base.replace("/calibrations", "/health")
+                    shutdown = base.replace("/calibrations", "/shutdown")
+                    self.assertEqual(request(health, "GET"),
+                                     {"service": "k2-auto-pa", "printer": PRINTER, "api": API_VERSION,
+                                      "build": build_id(), "busy": False, "supported_nozzles_mm": [.4, .6]})
                     first = request(base, "POST", PAYLOAD)
                     first_url = f"{base}/{first['id']}"
                     self.assertTrue(ready.wait(2))
                     self.assertEqual(request(first_url, "GET")["message"], "Measuring.")
+                    self.assertTrue(request(health, "GET")["busy"])
+                    with self.assertRaises(HTTPError) as running:
+                        request(shutdown, "POST")
+                    self.assertEqual(running.exception.code, 409)
                     with self.assertRaises(HTTPError) as overlapping:
                         request(base, "POST", PAYLOAD)
                     self.assertEqual(overlapping.exception.code, 409)
@@ -627,6 +632,14 @@ class HelperTest(unittest.TestCase):
                     result = wait_for(f"{base}/{second['id']}", "complete")["result"]
                     self.assertEqual(result, {"candidate": .05, "slot": "1B"})
                     self.assertEqual(request(first_url, "GET")["state"], "canceled")
+                    with self.assertRaises(HTTPError) as page:
+                        urlopen(Request(shutdown, data=b"", method="POST", headers={"Origin": "http://x"}), timeout=2)
+                    self.assertEqual(page.exception.code, 403)
+                    self.assertEqual(request(shutdown, "POST")["message"], "Stopping.")
+                    thread.join(2)
+                    self.assertFalse(thread.is_alive())
+                    with self.assertRaisesRegex(RuntimeError, "restarting"):
+                        server.start_calibration(PAYLOAD)
                 finally:
                     server.cancel.set()
                     server.shutdown()
