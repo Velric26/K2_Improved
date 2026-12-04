@@ -23,7 +23,6 @@ GAP_SECONDS = .012
 SENT = re.compile(r"^Sent \d+ (.+)$")
 # Calibration constants (materials, flow ceilings, test plans) live in the PC companion.
 # The printer side only enforces hardware bounds: nozzle range and the live extruder limits.
-HOST_LIMITS = "host-defined limits"
 NOZZLE_RANGE_C = (150, 300)
 CURRENT_PROBE_SECONDS = 16
 CURRENT_PROBE_MIN_FLOW = 8
@@ -68,7 +67,7 @@ def observed_pressure_commands(frames):
     return PressureProtocol(start, stop, duration)
 
 
-def decode_samples(packets, samples, expand_tick=None):
+def decode_samples(packets, samples):
     before = len(samples)
     for _ in range(len(packets)):
         tick_bytes, data_bytes = packets.popleft()
@@ -76,8 +75,7 @@ def decode_samples(packets, samples, expand_tick=None):
         _, values = unzip_data(data_bytes)
         if len(ticks) != len(values):
             raise ValueError("The nozzle MCU returned mismatched sample and tick counts.")
-        samples.update(((expand_tick(tick) if expand_tick else tick), value)
-                       for tick, value in zip(ticks, values) if tick)
+        samples.update((tick, value) for tick, value in zip(ticks, values) if tick)
     return len(samples) - before
 
 
@@ -152,18 +150,14 @@ class StockDirectPressure:
         self.gcode.register_command("STOCK_PA_DIRECT_TEST", self.cmd_TEST,
                                     desc="Benchmark the stock nozzle MCU pressure buffer with the printer stationary")
         self.gcode.register_command("STOCK_PA_DIRECT_STROKE", self.cmd_STROKE,
-                                    desc=f"Capture a bounded pressure stroke including a measured Max Flow peak ({HOST_LIMITS})")
-        self.gcode.register_command("STOCK_PA_DIRECT_PA_STROKE", self.cmd_STROKE,
-                                    desc="Capture a continuous pressure stroke for the selected CFS slot")
-        self.gcode.register_command("STOCK_PA_DIRECT_FLOW", self.cmd_FLOW,
-                                    desc="Capture a two-second extrusion-only flow probe over the purge chute")
+                                    desc="Capture the pressure of one slow-peak-slow stroke over the purge chute")
         self.gcode.register_command("STOCK_PA_DIRECT_MOTOR_TEST", self.cmd_MOTOR_TEST,
                                     desc="Verify the stock extruder motor's read-only current telemetry")
         self.gcode.register_command("STOCK_PA_DIRECT_CURRENT_FLOW", self.cmd_CURRENT_FLOW,
-                                    desc=("Measure servo current in all CFS slots during a 16-second flow step "
-                                          f"(minimum {CURRENT_PROBE_MIN_FLOW} mm3/s, {HOST_LIMITS})"))
+                                    desc=("Measure servo current during a 16-second flow step over the purge chute "
+                                          "(minimum %d mm3/s)" % CURRENT_PROBE_MIN_FLOW))
 
-    def check_idle(self, gcmd, nozzle_target=0, bed_target=0):
+    def check_idle(self, gcmd, nozzle_target=0):
         stats = self.printer.lookup_object("print_stats")
         sdcard = self.printer.lookup_object("virtual_sdcard")
         pause = self.printer.lookup_object("pause_resume")
@@ -176,7 +170,7 @@ class StockDirectPressure:
             planned, current, empty = toolhead.check_busy(now)
             if (stats.state not in ("standby", "complete", "cancelled") or sdcard.is_active()
                     or pause.get_status(now)["is_paused"] or not empty
-                    or bed.get_status(now)["target"] != bed_target or nozzle.get_status(now)["target"] != nozzle_target):
+                    or bed.get_status(now)["target"] or nozzle.get_status(now)["target"] != nozzle_target):
                 raise gcmd.error("The direct pressure benchmark requires an idle printer with the expected bed and nozzle targets.")
             if planned <= current + .02:
                 return
@@ -189,7 +183,7 @@ class StockDirectPressure:
         if reply["err"]:
             raise ValueError("The nozzle MCU rejected the pressure %s (error %s)." % (operation, reply["err"]))
 
-    def collect(self, mcu, protocol, windows, continuous, stroke=None, lead_seconds=.12, motion=None, motor=None):
+    def collect(self, mcu, protocol, windows, continuous, stroke=None, lead_seconds=.12, motor=None):
         start_args, stop_args, period = protocol
         serial = mcu._serial
         oid = start_args[0]
@@ -219,22 +213,7 @@ class StockDirectPressure:
         samples = {}
         new_counts = []
         started = False
-        motion_rows = {}
-        capture_errors = []
-        expand_tick = mcu.clock32_to_clock64 if motion else None
-        motion_start = mcu.estimated_print_time(self.reactor.monotonic()) - .1 if motion else None
-
-        def drain(eventtime):
-            try:
-                decode_samples(packets, samples, expand_tick)
-                moves, _ = motion.extract_trapq(motion_start, mcu.estimated_print_time(eventtime) + .1)
-                motion_rows.update((m.print_time, [m.print_time, m.move_t, m.start_v, m.accel]) for m in moves)
-            except (ValueError, OSError) as exc:
-                capture_errors.append(str(exc))
-                return self.reactor.NEVER
-            return eventtime + .20
-
-        timer = motor_timer = None
+        motor_timer = None
         try:
             try:
                 for _ in range(windows):
@@ -249,18 +228,16 @@ class StockDirectPressure:
                         self.reactor.pause(max(start_at + period, self.reactor.monotonic()))
                     else:
                         self.reactor.pause(self.reactor.monotonic() + lead_seconds)
-                        if not decode_samples(packets, samples, expand_tick):
+                        if not decode_samples(packets, samples):
                             raise ValueError("No pressure samples arrived before the extrusion stroke.")
                         if motor and len(motor.samples) < 2:
                             raise ValueError("The extruder motor did not supply current before the pull.")
-                        if motion:
-                            timer = self.reactor.register_timer(drain, self.reactor.NOW)
                         stroke()
                         self.reactor.pause(self.reactor.monotonic() + .14)
                     if not continuous:
                         self.check_ack(stop.send(stop_args), "stop")
                         started = False
-                    decode_samples(packets, samples, expand_tick)
+                    decode_samples(packets, samples)
                     new_counts.append(len(samples) - before)
                     if continuous and new_counts[-3:] == [0, 0, 0]:
                         break
@@ -271,8 +248,6 @@ class StockDirectPressure:
         finally:
             if motor_timer is not None:
                 self.reactor.unregister_timer(motor_timer)
-            if timer is not None:
-                self.reactor.unregister_timer(timer)
             if previous_override is None:
                 del parser.parse
             else:
@@ -282,12 +257,12 @@ class StockDirectPressure:
                     serial.handlers.pop(ack_key, None)
                 else:
                     serial.handlers[ack_key] = original_ack_handler
-        new_counts[-1] += decode_samples(packets, samples, expand_tick)
+        new_counts[-1] += decode_samples(packets, samples)
         if not samples:
             logging.info("Direct pressure reply headers seen: %s", replies)
-        pressure = sorted((mcu.clock_to_print_time(tick if expand_tick else mcu.clock32_to_clock64(tick)), value)
+        pressure = sorted((mcu.clock_to_print_time(mcu.clock32_to_clock64(tick)), value)
                           for tick, value in samples.items())
-        return pressure, new_counts, [motion_rows[t] for t in sorted(motion_rows)], capture_errors
+        return pressure, new_counts
 
     def cmd_TEST(self, gcmd):
         windows = gcmd.get_int("WINDOWS", 12, minval=2, maxval=30)
@@ -316,15 +291,11 @@ class StockDirectPressure:
 
     def cmd_STROKE(self, gcmd):
         slot, material_code, target, diameter = self.flow_profile(gcmd)
-        flow = gcmd.get_float("FLOW", 12., above=0., maxval=self.flow_limit(diameter))
-        band = gcmd.get("BAND", None)
-        if not math.isfinite(flow) or (band is None and flow not in (12., 24.)):
-            raise gcmd.error("Specify BAND=LOWER or BAND=PEAK for a profile-based flow target.")
-        if band is not None and band not in ("LOWER", "PEAK"):
-            raise gcmd.error("BAND must be LOWER or PEAK.")
-        peak = 5. if band is None and flow == 12. else flow / (math.pi * (diameter / 2) ** 2)
-        lower = band == "LOWER" or (band is None and flow == 12.)
-        slow = peak * (.4 if lower else .55)
+        flow = gcmd.get_float("FLOW", above=0., maxval=self.flow_limit(diameter))
+        if not math.isfinite(flow):
+            raise gcmd.error("Set a finite peak FLOW in mm3/s.")
+        peak = flow / (math.pi * (diameter / 2) ** 2)
+        slow = peak * .55  # The slow segments run at 55 % of the peak filament speed.
         feeds = (slow, peak, slow)
         segments = ((115.34, 24, .85), (115.94, 60, .60), (116.28, 24, .85))
         now = self.reactor.monotonic()
@@ -353,26 +324,6 @@ class StockDirectPressure:
 
         self.check_purge_position(gcmd, slot, material_code, target)
         self.benchmark(gcmd, 1, True, stroke, feeds, nozzle_target=target)
-
-    def cmd_FLOW(self, gcmd):
-        slot, material_code, target, diameter = self.flow_profile(gcmd)
-        flow = gcmd.get_int("FLOW", minval=5, maxval=int(self.flow_limit(diameter)))
-        speed = flow / (math.pi * (diameter / 2) ** 2)
-
-        def stroke():
-            self.check_purge_position(gcmd, slot, material_code, target)
-            extruder = self.printer.lookup_object("toolhead").get_extruder()
-            if extruder.get_status(self.reactor.monotonic())["pressure_advance"] != 0:
-                raise gcmd.error("Set pressure advance to zero before probing max flow.")
-            self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=k2_pa_direct_flow")
-            try:
-                self.gcode.run_script_from_command(
-                    "M83\nM220 S100\nM221 S100\nG1 E%.6f F%.6f\nM400" % (2 * speed, 60 * speed))
-            finally:
-                self.gcode.run_script_from_command("RESTORE_GCODE_STATE NAME=k2_pa_direct_flow")
-
-        self.check_purge_position(gcmd, slot, material_code, target)
-        self.benchmark(gcmd, 1, True, stroke, (speed,), nozzle_target=target, lead_seconds=.45)
 
     def cmd_CURRENT_FLOW(self, gcmd):
         slot, material, target, diameter = self.flow_profile(gcmd)
@@ -458,9 +409,9 @@ class StockDirectPressure:
         return path
 
     def benchmark(self, gcmd, windows, continuous, stroke=None, feeds=None, nozzle_target=0, lead_seconds=.12,
-                  stream=False, motor_current=False, planned=None, bed_target=0):
+                  motor_current=False):
         name = self.capture_name(gcmd)
-        self.check_idle(gcmd, nozzle_target, bed_target)
+        self.check_idle(gcmd, nozzle_target)
         mcu = self.printer.lookup_object("mcu nozzle_mcu")
         try:
             seen = set(sent_frames(mcu._serial))
@@ -472,25 +423,19 @@ class StockDirectPressure:
                 logging.info("Stock pressure command trace: %s",
                              [frame for frame in frames if "_prtouch_pres " in frame])
                 raise
-            self.check_idle(gcmd, nozzle_target, bed_target)
+            self.check_idle(gcmd, nozzle_target)
             motion = self.printer.lookup_object("motion_report").trapqs["extruder"] if stroke else None
             motor = StockExtruderCurrent(mcu, self.reactor) if motor_current else None
-            samples, new_counts, streamed_moves, errors = self.collect(
-                mcu, protocol, windows, continuous, stroke, lead_seconds, motion if stream else None, motor)
+            samples, new_counts = self.collect(mcu, protocol, windows, continuous, stroke, lead_seconds, motor)
             result = {"mode": "single_start" if continuous else "windowed", "protocol": protocol._asdict(),
                       "samples": samples, "new_samples_per_window": new_counts, "timing": timing_stats(samples)}
             if stroke:
                 moves, _ = motion.extract_trapq(samples[0][0] - .1, samples[-1][0] + .1)
-                rows = {m[0]: m for m in streamed_moves}
-                rows.update((m.print_time, [m.print_time, m.move_t, m.start_v, m.accel]) for m in moves)
+                rows = {m.print_time: [m.print_time, m.move_t, m.start_v, m.accel] for m in moves}
                 result["moves"] = [rows[t] for t in sorted(rows)]
                 result["filament_feed_mm_s"] = feeds
-                if stream:
-                    result["stream_errors"] = errors
             if motor:
                 result.update(motor_current=motor.samples, motor_missed=motor.missed)
-            if planned is not None:
-                result["planned_segments"] = planned
             path = self.save_capture(name, result)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise gcmd.error("Stock direct pressure benchmark: %s" % exc)

@@ -16,7 +16,7 @@ import k2_calibration_plugin as plugin  # noqa: E402
 EDITED = types.SimpleNamespace(name="another preset", is_dirty=False)
 LOOPS = {"outer_wall": {"flow": 25., "speed": 200., "acceleration": 5000.},
          "inner_wall": {"flow": 40., "speed": 300., "acceleration": 5000.}}
-SLOT = {"slot": "1C", "material": "ABS", "max_flow": True, "pa_peak_limit_mm3_s": 48}
+SLOT = {"slot": "1C", "material": "ABS", "usable": True, "max_flow_ceiling_mm3_s": 48}
 
 
 class Preset:
@@ -61,11 +61,26 @@ class ProfileTest(unittest.TestCase):
                 plugin.calibration_profile(Preset(filament_type=material), EDITED)
 
 
+class ColorTest(unittest.TestCase):
+    def test_the_preset_colour_is_read_as_six_hex_digits(self):
+        for stored, shown in ((["#72A530"], "#72a530"), ("#FFA800CC", "#ffa800"), (None, None), ([""], None),
+                              (["red"], None), (["#12345"], None)):
+            with self.subTest(stored=stored):
+                self.assertEqual(plugin.filament_color(Preset(filament_colour=stored)), shown)
+
+    def test_the_page_draws_a_square_in_both_dropdowns(self):
+        for picker in ('id="preset-color"', 'id="slot-color"', "paint('preset', preset?.color)",
+                       "paint('slot', slot?.color)", "appearance: base-select",
+                       "entry(p.name + temperature, p.name, p.color)", "entry(label, s.slot, s.color)"):
+            self.assertIn(picker, plugin.PAGE)
+
+
 class RequestTest(unittest.TestCase):
     def test_auto_pa_accepts_a_preset_with_an_adaptive_model(self):
         profile = plugin.calibration_profile(Preset(adaptive_pressure_advance=["1"]), EDITED)
         payload = plugin.request_for("pressure_advance", profile, SLOT, "192.0.2.10", .6, 20., 0.)
-        self.assertEqual((payload["kind"], payload["max_flow_mm3_s"]), ("pressure_advance", 20.))
+        self.assertEqual((payload["kind"], payload["max_flow_mm3_s"], payload["pa_seed"]), ("pressure_advance", 20., .045))
+        self.assertNotIn("reader", payload)
 
     def test_max_flow_then_adaptive_pa_sends_loops_and_seed(self):
         profile = plugin.calibration_profile(Preset(), EDITED)
@@ -79,6 +94,16 @@ class RequestTest(unittest.TestCase):
         text, changes = plugin.describe_result("adaptive_pa", {"points": points}, {})
         self.assertIn("chute 21.3 mm³/s", text)
         self.assertIn("0.0650,20.16,5000", changes["adaptive_pressure_advance_model"])
+
+    def test_an_unusable_or_different_slot_is_refused(self):
+        profile = plugin.calibration_profile(Preset(), EDITED)
+        for slot, message in (({**SLOT, "usable": False}, "cannot feed"), ({**SLOT, "material": "PETG"}, "match")):
+            with self.subTest(slot=slot), self.assertRaisesRegex(ValueError, message):
+                plugin.request_for("pressure_advance", profile, slot, "192.0.2.10", .6, 20., 0.)
+
+    def test_the_page_lists_every_slot_and_disables_those_that_do_not_fit(self):
+        self.assertIn("for (const s of state.slots)", plugin.PAGE)
+        self.assertIn("option.disabled = !fits(s, preset)", plugin.PAGE)
 
     def test_auto_pa_uses_the_slot_flow_limit(self):
         profile = plugin.calibration_profile(Preset(filament_max_volumetric_speed=["60"]), EDITED)
@@ -108,6 +133,18 @@ class DescribeTest(unittest.TestCase):
                              "pa_message": "Adaptive PA was skipped."}, {})
         self.assertTrue(text.endswith("Adaptive PA was skipped."))
         self.assertEqual(list(changes), ["filament_max_volumetric_speed"])
+
+    def test_auto_pa_reports_its_pa_scores_report_and_a_limit(self):
+        result = {"candidate": .15, "selected_scores": [.04, .05], "capped": True, "report_file": "r.json"}
+        text, changes = plugin.describe_result("pressure_advance", result, {"max_flow_mm3_s": 20.})
+        self.assertEqual(changes, {"pressure_advance": "0.15", "enable_pressure_advance": "1"})
+        for line in ("Pressure advance: 0.1500", "speedup 0.0400, slowdown 0.0500", "PA LIMIT REACHED",
+                     "PA report: r.json"):
+            self.assertIn(line, text)
+
+    def test_max_flow_links_its_report(self):
+        text, _ = plugin.describe_result("max_flow", {**self.FLOW, "report_file": "flow.json"}, {})
+        self.assertIn("Flow report: flow.json", text)
 
 
 class HealthTest(unittest.TestCase):

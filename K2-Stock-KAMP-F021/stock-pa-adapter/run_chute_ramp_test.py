@@ -9,14 +9,12 @@ flow. If the best PA moves with the ramp, a chute-based Adaptive PA is worth bui
 
 import argparse
 import json
-import math
 import statistics
-import time
 from pathlib import Path
 
-from analyze_sweep import score_edges
-from run_short_pa_sweep import (CALIBRATION_LIMITS, CALIBRATION_SMOOTH, Sweep, download_capture, limit_command,
-                                motion_limits)
+from printer import CALIBRATION_LIMITS, CALIBRATION_SMOOTH, PURGE_POSITION, Moonraker, Printer, limit_command
+from scoring import score_edges
+from session import ChuteSession
 
 PAS = (350, 450, 550, 650, 750, 850)  # Ten-thousandths of a second.
 STEP = "step"  # The normal chute stroke: head accel 500, an almost instant flow change.
@@ -36,25 +34,18 @@ def conditions(flows, accels, line_area):
     return rows
 
 
-def stroke(sweep, condition, k, repeat, stamp, diameter, prime_mm, folder):
-    current = sweep.status()
-    if not sweep.idle(current):
-        raise RuntimeError("The printer is no longer idle.")
-    sweep.check_filament(current)
-    sweep.check_position(current)
-    nozzle = current["extruder"]
-    if nozzle["target"] != sweep.temperature or abs(nozzle["temperature"] - sweep.temperature) > 5:
-        raise RuntimeError("The nozzle temperature moved outside the calibration range.")
+def stroke(printer, condition, k, repeat, stamp, diameter, prime_mm):
+    printer.check_ready()
     accel = condition["print_accel"]
-    name = f"{sweep.slot.lower()}_ramp_{stamp}_{k}_{round(condition['flow'])}_{accel}_{repeat}"
+    name = f"{printer.slot.lower()}_ramp_{stamp}_{k}_{round(condition['flow'])}_{accel}_{repeat}"
     head = condition["head_accel"]
-    sweep.send(f"SET_PRESSURE_ADVANCE ADVANCE={k / 10000:.4f} SMOOTH_TIME={CALIBRATION_SMOOTH}",
-               f"G1 E{prime_mm:g} F120", "M400", limit_command((head, head)),
-               f"STOCK_PA_DIRECT_STROKE NAME={name} FLOW={condition['flow']:.8f} BAND=PEAK SLOT={sweep.slot}"
-               f" MATERIAL={sweep.material} TEMPERATURE={sweep.temperature} DIAMETER={diameter:.8f}",
-               limit_command(CALIBRATION_LIMITS), "G1 X115 F120", "M400", timeout=90)
+    printer.send(f"SET_PRESSURE_ADVANCE ADVANCE={k / 10000:.4f} SMOOTH_TIME={CALIBRATION_SMOOTH}",
+                 f"G1 E{prime_mm:g} F120", "M400", limit_command((head, head)),
+                 f"STOCK_PA_DIRECT_STROKE NAME={name} FLOW={condition['flow']:.8f} SLOT={printer.slot}"
+                 f" MATERIAL={printer.material} TEMPERATURE={printer.temperature} DIAMETER={diameter:.8f}",
+                 limit_command(CALIBRATION_LIMITS), f"G1 X{PURGE_POSITION[0]:g} F120", "M400", timeout=90)
     filename = f"stock_pa_direct_{name}.json"
-    result = score_edges(download_capture(sweep, filename, folder))
+    result = score_edges(printer.download_capture(filename))
     edges = [result[edge]["rms"] if result[edge] else None for edge in ("rise", "fall")]
     return {"flow": condition["flow"], "print_accel": accel, "head_accel": head, "pa": k / 10000,
             "repeat": repeat, "file": filename, "rise": edges[0], "fall": edges[1],
@@ -96,56 +87,44 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     stop = args.output / "STOP"
-    stamp = time.strftime("%H%M%S")
 
     def check_cancel():
         if stop.exists():
             raise RuntimeError("Stopped by the STOP file.")
 
-    sweep = Sweep(args.host, args.output, stamp, args.slot, args.material, check_cancel)
-    sweep.temperature = args.temperature
+    printer = Printer(Moonraker(args.host), args.slot, args.material, args.temperature, args.output, check_cancel)
+    session = ChuteSession(printer, "chute_ramp", print, .4)
+    session.open()
+    stamp = session.stamp
     rows = conditions(args.flows, [int(a) for a in args.accels], args.line_area)
-    report = {"slot": f"1{args.slot}", "material": args.material, "temperature_c": args.temperature,
-              "line_area_mm2": args.line_area, "conditions": rows, "captures": []}
-    summary = args.output / f"chute_ramp_{stamp}_summary.json"
-    from orca_auto_pa import prepare_slot
+    report = session.report
+    report.update(line_area_mm2=args.line_area, conditions=rows, captures=[])
 
-    state = sweep.status()
-    ext = state["extruder"]
-    if not sweep.idle(state) or ext["target"] or state["heater_bed"]["target"] or ext["nozzle_diameter"] != .4:
-        raise RuntimeError("The K2 must be idle with heaters off and the 0.4 mm nozzle.")
-    limits = motion_limits(state)
-    sweep.send("SAVE_GCODE_STATE NAME=k2_chute_ramp")
-    strokes = 0
-    try:
-        print(f"Preparing {args.material} from slot 1{args.slot} at {args.temperature} °C.", flush=True)
-        prepare_slot(sweep, state)
-        sweep.check_position(sweep.status())
-        sweep.send(limit_command(CALIBRATION_LIMITS), "G90", "M83", "M220 S100", "M221 S100")
+    def measure(_session):
+        printer.check_position(printer.status())
+        printer.send(limit_command(CALIBRATION_LIMITS), "G90", "M83", "M220 S100", "M221 S100")
         total = len(PAS) * len(rows) * 2
         for repeat in (1, 2):
             for k in (PAS if repeat == 1 else reversed(PAS)):
                 for condition in (rows if repeat == 1 else reversed(rows)):
                     check_cancel()
-                    if strokes and strokes % 2 == 0:
-                        sweep.wipe()
-                    row = stroke(sweep, condition, k, repeat, stamp, 1.75, 3.0, args.output)
-                    strokes += 1
+                    if report["strokes"] and report["strokes"] % 2 == 0:
+                        printer.wipe()
+                    row = stroke(printer, condition, k, repeat, stamp, 1.75, 3.0)
+                    report["strokes"] += 1
                     report["captures"].append(row)
-                    print(f"[{strokes}/{total}] PA {row['pa']:.4f} flow {row['flow']:g} accel {row['print_accel']} "
-                          f"(head {row['head_accel']:.1f}): rise {row['rise']} fall {row['fall']}", flush=True)
+                    print(f"[{report['strokes']}/{total}] PA {row['pa']:.4f} flow {row['flow']:g} accel "
+                          f"{row['print_accel']} (head {row['head_accel']:.1f}): rise {row['rise']} fall {row['fall']}",
+                          flush=True)
                     report["results"] = summarize(report["captures"])
-                    summary.write_text(json.dumps(report, indent=1), encoding="utf-8")
-        report["completed"] = True
+                    session.report_path.write_text(json.dumps(report, indent=1), encoding="utf-8")
+        return {}
+
+    try:
+        session.run(measure)
     finally:
-        state = sweep.status()
-        if sweep.idle(state):
-            sweep.send("M104 S0", limit_command(limits),
-                       f"SET_PRESSURE_ADVANCE ADVANCE={ext['pressure_advance']} SMOOTH_TIME={ext['smooth_time']}",
-                       "RESTORE_GCODE_STATE NAME=k2_chute_ramp MOVE=0")
-            sweep.park_after_purge(sweep.status())
         report["results"] = summarize(report["captures"])
-        summary.write_text(json.dumps(report, indent=1), encoding="utf-8")
+        session.report_path.write_text(json.dumps(report, indent=1), encoding="utf-8")
         for result in report["results"]:
             print(f"flow {result['flow']:g} accel {result['print_accel']}: best PA {result['best_pa']:.4f}"
                   + (" (at the edge of the candidates)" if result["edge"] else ""), flush=True)

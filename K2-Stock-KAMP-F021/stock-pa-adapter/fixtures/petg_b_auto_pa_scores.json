@@ -1,0 +1,169 @@
+{
+ "source": "PETG, CFS 1B, 240 \u00b0C, 0.4 mm nozzle, Dec 3 2026: Auto PA at the 20.155 mm\u00b3/s outer wall flow",
+ "flow_mm3_s": 20.15504320207199,
+ "selected_pa": 0.053,
+ "captures": [
+  {
+   "k": 550,
+   "repeat": 1,
+   "scores": [
+    0.06251344157145039,
+    0.061378385479804475
+   ],
+   "file": "stock_pa_direct_b_ref_125810_550_P1.json"
+  },
+  {
+   "k": 600,
+   "repeat": 1,
+   "scores": [
+    0.0543613651112986,
+    0.08374410165105764
+   ],
+   "file": "stock_pa_direct_b_ref_125810_600_P1.json"
+  },
+  {
+   "k": 650,
+   "repeat": 1,
+   "scores": [
+    0.06939219888927686,
+    0.06400872672099969
+   ],
+   "file": "stock_pa_direct_b_ref_125810_650_P1.json"
+  },
+  {
+   "k": 700,
+   "repeat": 1,
+   "scores": [
+    0.08222525321099872,
+    0.050756619175031686
+   ],
+   "file": "stock_pa_direct_b_ref_125810_700_P1.json"
+  },
+  {
+   "k": 750,
+   "repeat": 1,
+   "scores": [
+    0.0884456582630717,
+    0.0641406933791819
+   ],
+   "file": "stock_pa_direct_b_ref_125810_750_P1.json"
+  },
+  {
+   "k": 750,
+   "repeat": 2,
+   "scores": [
+    0.07403390088118249,
+    0.06335287178596428
+   ],
+   "file": "stock_pa_direct_b_ref_125810_750_P2.json"
+  },
+  {
+   "k": 700,
+   "repeat": 2,
+   "scores": [
+    0.09300775992814068,
+    0.05362657780164738
+   ],
+   "file": "stock_pa_direct_b_ref_125810_700_P2.json"
+  },
+  {
+   "k": 650,
+   "repeat": 2,
+   "scores": [
+    0.07945829571687972,
+    0.047697726123772974
+   ],
+   "file": "stock_pa_direct_b_ref_125810_650_P2.json"
+  },
+  {
+   "k": 600,
+   "repeat": 2,
+   "scores": [
+    0.0661143018703477,
+    0.06731095737429696
+   ],
+   "file": "stock_pa_direct_b_ref_125810_600_P2.json"
+  },
+  {
+   "k": 550,
+   "repeat": 2,
+   "scores": [
+    0.05495218847083829,
+    0.06812597461869556
+   ],
+   "file": "stock_pa_direct_b_ref_125810_550_P2.json"
+  },
+  {
+   "k": 525,
+   "repeat": 1,
+   "scores": [
+    0.06120375669295652,
+    0.08179234028669582
+   ],
+   "file": "stock_pa_direct_b_ref_125810_525_P1.json"
+  },
+  {
+   "k": 575,
+   "repeat": 1,
+   "scores": [
+    0.05757838794351616,
+    0.07498006098568748
+   ],
+   "file": "stock_pa_direct_b_ref_125810_575_P1.json"
+  },
+  {
+   "k": 575,
+   "repeat": 2,
+   "scores": [
+    0.053048713822125525,
+    0.07361739034878541
+   ],
+   "file": "stock_pa_direct_b_ref_125810_575_P2.json"
+  },
+  {
+   "k": 525,
+   "repeat": 2,
+   "scores": [
+    0.039733400124533136,
+    0.056055256299933215
+   ],
+   "file": "stock_pa_direct_b_ref_125810_525_P2.json"
+  },
+  {
+   "k": 520,
+   "repeat": 1,
+   "scores": [
+    0.048992879272104294,
+    0.059172550958843405
+   ],
+   "file": "stock_pa_direct_b_ref_125810_520_P1.json"
+  },
+  {
+   "k": 530,
+   "repeat": 1,
+   "scores": [
+    0.04503273731623544,
+    0.05772004836273567
+   ],
+   "file": "stock_pa_direct_b_ref_125810_530_P1.json"
+  },
+  {
+   "k": 530,
+   "repeat": 2,
+   "scores": [
+    0.040982084022818124,
+    0.034507719532876666
+   ],
+   "file": "stock_pa_direct_b_ref_125810_530_P2.json"
+  },
+  {
+   "k": 520,
+   "repeat": 2,
+   "scores": [
+    0.03340962751562584,
+    0.07001357884255152
+   ],
+   "file": "stock_pa_direct_b_ref_125810_520_P2.json"
+  }
+ ]
+}

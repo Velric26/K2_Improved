@@ -1,11 +1,14 @@
-"""Loopback companion for Orca's stock K2 extrusion calibrations."""
+"""Loopback companion for Orca's stock K2 extrusion calibrations: the HTTP API on 127.0.0.1.
+
+The calibrations themselves are in calibrations.py.
+"""
 
 import argparse
 import atexit
 import faulthandler
 import hashlib
 import json
-import math
+import re
 import signal
 import sys
 import traceback
@@ -13,26 +16,18 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from run_chute_adaptive_pa import grid as loop_grid, measure as measure_chute, retraction
-from run_direct_pa_refinement import measure as measure_direct, rank as rank_direct
-from run_max_flow import MaxFlowRun, probe_ceiling
-from materials import CFS_MATERIALS, MATERIAL_TYPES
-from run_short_pa_sweep import (MOTION, SENSOR, Sweep, limit_command, motion_limits, preset_flows, require_adapter,
-                                require_nozzle)
+from calibrations import SUPPORTED_NOZZLES_MM, check_request, run_job
+from materials import CFS_MATERIALS
+from printer import Moonraker, require_adapter
+from run_max_flow import probe_ceiling
+from session import Cancelled
 
-PA_PEAK_LIMIT = 24
 # Raise when the plugin and companion must change together; the plugin requires the same number.
-API_VERSION = 1
-NOZZLE_RANGE_C = (150, 300)  # Hardware sanity bounds. Orca enforces the filament preset range.
-SUPPORTED_NOZZLES_MM = (0.4, 0.6)
-
-
-class Cancelled(RuntimeError):
-    pass
+API_VERSION = 2
+SLOT_QUERY = "/printer/objects/query?box&extruder=nozzle_diameter&k2_stock_pa_capture=adapter_version"
 
 
 def build_id(folder=Path(__file__).resolve().parent):
@@ -44,398 +39,34 @@ def build_id(folder=Path(__file__).resolve().parent):
     return digest.hexdigest()[:12]
 
 
-def pa_peak_limit(slot, material, temperature, nozzle_mm):
-    return probe_ceiling(slot, material, nozzle_mm)
+def cfs_color(value):
+    """A CFS spool colour, reported as "0" plus RRGGBB, as #rrggbb; None if the CFS reports none."""
+    if isinstance(value, str) and re.fullmatch(r"0[0-9A-Fa-f]{6}", value):
+        return "#" + value[1:].lower()
+    return None
 
 
-def unverified_cleanup(sweep, failure):
-    """Return the printer state if idle; otherwise stop the run, keeping the original error and cutting heaters when safe."""
-    try:
-        state = sweep.status()
-    except Exception as error:
-        if failure is None:
-            raise
-        raise type(failure)(f"{failure} Cleanup could not reach the printer ({error}).") from failure
-    if sweep.idle(state):
-        return state
-    heaters_off = False
-    if state["print_stats"]["state"] != "printing":
-        try:
-            sweep.send("M104 S0")
-            heaters_off = True
-        except Exception:
-            pass
-    message = "The printer state changed before cleanup could be verified."
-    message += " The heaters were switched off." if heaters_off else " Check the heaters on the printer."
-    if failure is not None:
-        message = f"{failure} {message}"
-    raise (Cancelled if isinstance(failure, Cancelled) else RuntimeError)(message) from failure
-
-
-def retract_before_cooling(sweep, state, length, speed):
-    """Pull the filament back while the nozzle is still hot, so it does not ooze as it cools."""
-    try:
-        if state["extruder"]["can_extrude"] is True and state[SENSOR]["filament_detected"] is True:
-            sweep.send("SAVE_GCODE_STATE NAME=k2_finish_retract", "M83", f"G1 E-{length:g} F{speed * 60:.0f}", "M400",
-                       "RESTORE_GCODE_STATE NAME=k2_finish_retract MOVE=0")
-    except Exception:
-        pass  # The heaters must still switch off below, whatever happens here.
-
-
-def cap_loops(loops, flow):
-    """Slow every feature loop above the measured Max Flow down to it.
-
-    Capping can leave an acceleration with one distinct flow, which Orca's model ignores, so loops in
-    such a group are dropped. The outer and inner walls are always kept.
-    """
-    capped = {}
-    for feature, settings in loops.items():
-        settings = dict(settings)
-        if settings["flow"] > flow:
-            settings["speed"] = settings["speed"] * flow / settings["flow"]
-            settings["flow"] = flow
-        capped[feature] = settings
-    groups = {}
-    for feature, settings in capped.items():
-        groups.setdefault(settings["acceleration"], {})[feature] = round(settings["flow"], 2)
-    for flows in groups.values():
-        if len(set(flows.values())) < 2:
-            for feature in flows:
-                if feature not in ("outer_wall", "inner_wall"):
-                    del capped[feature]
-    return capped
-
-
-def check_request(payload, printer_host):
-    if not isinstance(payload, dict) or payload.get("printer") != printer_host:
-        raise ValueError("The calibration helper is configured for a different K2.")
-    slot, material = payload.get("slot"), payload.get("material")
-    if slot not in ("1A", "1B", "1C", "1D") or material not in MATERIAL_TYPES:
-        raise ValueError("Select a spool in CFS unit 1 whose CFS material matches the filament preset type.")
-    mode = payload.get("kind", "pressure_advance")
-    if mode not in ("pressure_advance", "max_flow", "flow_then_pa", "adaptive_pa"):
-        raise ValueError("Unknown K2 calibration type.")
-    reader = payload.get("reader")
-    direct = reader == "continuous"
-    if reader is not None and (not direct or mode != "pressure_advance"):
-        raise ValueError("Unknown pressure advance reader.")
-    if payload.get("nozzle_mm") not in SUPPORTED_NOZZLES_MM:
-        sizes = " or ".join(f"{size:g}" for size in SUPPORTED_NOZZLES_MM)
-        raise ValueError(f"Select a supported nozzle diameter in Orca ({sizes} mm).")
-    temperature = payload.get("temperature_c")
-    if type(temperature) is not int or not NOZZLE_RANGE_C[0] <= temperature <= NOZZLE_RANGE_C[1]:
-        raise ValueError("Use a nozzle temperature from %d to %d °C." % NOZZLE_RANGE_C)
-    if direct or mode in ("max_flow", "flow_then_pa", "adaptive_pa") or any(key in payload for key in
-                                ("max_flow_mm3_s", "filament_diameter_mm", "lower_flow_mm3_s")):
-        values = (payload.get("max_flow_mm3_s"), payload.get("filament_diameter_mm"))
-        if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0 for value in values):
-            raise ValueError("Set positive max volumetric speed and filament diameter values in Orca.")
-    if "lower_flow_mm3_s" in payload:
-        lower_flow = payload["lower_flow_mm3_s"]
-        peak = payload["max_flow_mm3_s"]
-        if (mode != "pressure_advance" or type(lower_flow) not in (int, float)
-                or not math.isfinite(lower_flow) or not 0 < lower_flow <= peak
-                or (not direct and lower_flow == peak)):
-            raise ValueError("Use positive PA flows in ascending order. Only the continuous reader can use equal peaks.")
-    if direct:
-        limit = pa_peak_limit(slot[1], material, payload["temperature_c"], payload["nozzle_mm"])
-        if payload["max_flow_mm3_s"] > limit:
-            raise ValueError(f"Continuous Auto PA supports a peak at or below {limit:g} mm³/s.")
-    for key, low, high in (("retraction_mm", 0, 5), ("retraction_speed_mm_s", 5, 100)):
-        if key in payload and (type(payload[key]) not in (int, float) or not low <= payload[key] <= high):
-            raise ValueError(f"Set the filament retraction between {low:g} and {high:g} ({key}).")
-    if mode in ("adaptive_pa", "flow_then_pa"):
-        limit = pa_peak_limit(slot[1], material, payload["temperature_c"], payload["nozzle_mm"])
-        loop_grid({**payload, "max_flow_mm3_s": limit} if mode == "flow_then_pa" else payload)
-    return slot[1], material
-
-
-def home(sweep):
-    """G28, retried once if the K2's sensorless Y homing misses (key22).
-
-    After a Klipper restart or reboot, the first Y homing finds the stop at full speed but often
-    misses the slower second touch. A second G28 then succeeds.
-    """
-    try:
-        sweep.send("G28", "M400", timeout=150)
-    except HTTPError as error:
-        if "key22" not in str(error) or not sweep.idle(sweep.status()):
-            raise
-        sweep.send("G28", "M400", timeout=150)
-
-
-def prepare_slot(sweep, state, recover_unassigned=False):
-    check_cancel = sweep.check_cancel or (lambda: None)
-    sweep.check_slot(state)
-    box = state["box"]
-    current = box["T1"]["filament"]
-    detected = state[SENSOR]["filament_detected"]
-    recover = False
-    if detected and current not in ("A", "B", "C", "D"):
-        recover = (recover_unassigned and current in (None, "None") and box.get("enable") == 1
-                   and box.get("filament") == 1)
-        if not recover:
-            raise RuntimeError("The nozzle detects filament, but the K2 cannot confirm CFS unit 1 as its source.")
-
-    if state["toolhead"]["homed_axes"] != "xyz":
-        home(sweep)
-    check_cancel()
-    sweep.send("BOX_GO_TO_EXTRUDE_POS", "M400")
-    if current != sweep.slot or not detected:
-        if detected and not recover:
-            sweep.send("BOX_QUIT_MATERIAL", "M400", timeout=200)
-            if sweep.status()[SENSOR]["filament_detected"]:
-                raise RuntimeError("The filament sensor did not clear after the stock unload.")
-        check_cancel()
-        address = f"T1{sweep.slot}"
-        try:
-            if recover:
-                # Match the stock load sequence for a nozzle that already contains filament.
-                # The stock retract command resolves the existing strand before a new slot is fed.
-                sweep.send("BOX_LOAD_MATERIAL_HEATING", "BOX_LOAD_MATERIAL_CUT_MATERIAL",
-                           "BOX_LOAD_MATERIAL_RETRUDE_MATERIAL", "M400", timeout=240)
-                if sweep.status()[SENSOR]["filament_detected"]:
-                    raise RuntimeError("The stock CFS recovery did not clear the nozzle filament sensor.")
-                check_cancel()
-                sweep.send(f"M109 S{sweep.temperature}", timeout=130)
-            else:
-                sweep.send("BOX_GO_TO_EXTRUDE_POS", f"M109 S{sweep.temperature}", "BOX_SAVE_FAN", timeout=130)
-            sweep.send(f"BOX_LOAD_MATERIAL_EXTRUDE_MATERIAL TNN={address}",
-                       f"BOX_LOAD_MATERIAL_MATERIAL_FLUSH TNN={address}", "BOX_LOAD_MATERIAL_END",
-                       "M400", timeout=260)
-        except Exception:
-            if sweep.idle(sweep.status()):
-                sweep.send("BOX_RESTORE_FAN")
-            raise
-    sweep.check_filament(sweep.status())
-    check_cancel()
-    sweep.send(f"M109 S{sweep.temperature}", "BOX_NOZZLE_CLEAN",
-               "BOX_GO_TO_EXTRUDE_POS", f"M109 S{sweep.temperature}", "M400", timeout=130)
-
-
-def run_calibration(host, output, request, cancel, update):
-    slot, material = check_request(request, urlsplit(host).hostname)
-    nozzle_mm = request["nozzle_mm"]
-    max_flow = request.get("max_flow_mm3_s")
-    diameter = request.get("filament_diameter_mm")
-    lower_flow = request.get("lower_flow_mm3_s")
-    find_max_flow = request.get("kind") == "max_flow"
-    # Adaptive PA measures each loop flow in the purge chute; it shares the chute strokes' setup and cleanup.
-    adaptive = request.get("kind") == "adaptive_pa"
-    direct = request.get("reader") == "continuous"
-    outer_only = direct and lower_flow is None
-    extended_stroke = direct and max_flow > PA_PEAK_LIMIT
-
-    def check_cancel():
-        if cancel.is_set():
-            raise Cancelled("Calibration canceled.")
-
-    stamp = time.strftime("%H%M%S")
-    sweep = Sweep(host, output, stamp, slot, material, check_cancel)
-    flow_run = None
-    sweep.temperature = int(request["temperature_c"])
-    state = sweep.status()
-    ext = state["extruder"]
-    require_nozzle(state, nozzle_mm)
-    require_adapter(state)
-    if not sweep.idle(state) or ext["target"] != 0 or state["heater_bed"]["target"] != 0:
-        raise RuntimeError("The K2 must be idle with the hotend and bed heaters off.")
-    if adaptive:
-        peak_limit = pa_peak_limit(slot, material, sweep.temperature, nozzle_mm)
-        conditions = loop_grid(request)
-    elif not (direct or find_max_flow or state["k2_stock_pa_capture"].get("samples")):
-        raise RuntimeError("The stock pressure adapter has no capture yet.")
-    if direct or adaptive:
-        original_limits = motion_limits(state)
-        direct_report = {"slot": f"1{slot}", "material": material, "nozzle_mm": nozzle_mm,
-                         "temperature_c": sweep.temperature,
-                         "flows": {"PEAK": max_flow} if outer_only else {"LOWER": lower_flow, "PEAK": max_flow},
-                         "prime_mm_per_stroke": 3.,
-                         "captures": [], "completed": False}
-        if adaptive:
-            direct_report = {"slot": f"1{slot}", "material": material, "nozzle_mm": nozzle_mm,
-                             "temperature_c": sweep.temperature, "conditions": [], "prime_mm_per_stroke": 3.,
-                             "completed": False}
-    sweep.check_slot(state)
-    if max_flow is not None:
-        settings = sweep.read("/printer/objects/query?configfile=settings")
-        extruder = settings["result"]["status"]["configfile"]["settings"]["extruder"]
-        if adaptive:
-            if not math.isclose(diameter, extruder["filament_diameter"], rel_tol=.005):
-                raise RuntimeError("Set the printer's filament diameter in the Orca filament preset.")
-        elif find_max_flow:
-            flow_run = MaxFlowRun(sweep, diameter, update, extruder, nozzle_mm=nozzle_mm)
-        else:
-            firmware_area = math.pi * (extruder["filament_diameter"] / 2) ** 2
-            firmware_limit = extruder["max_extrude_cross_section"]
-            bands = preset_flows(max_flow, diameter, lower_flow)
-            if outer_only:
-                bands = bands[-1:]
-            if any(speed * firmware_area / (move[1] / 60) > firmware_limit
-                   for band in bands for speed, move in zip(band, MOTION, strict=True)):
-                raise RuntimeError("A PA flow target exceeds the firmware's extrusion limit for this test.")
-            if extended_stroke and (
-                    not math.isclose(diameter, extruder["filament_diameter"], rel_tol=.005)
-                    or any(speed > extruder["max_extrude_only_velocity"]
-                           or speed * duration > extruder["max_extrude_only_distance"]
-                           for band in bands
-                           for speed, (_, _, duration) in zip(band, MOTION, strict=True))):
-                raise RuntimeError("The requested PA peak exceeds the printer's filament diameter or extrusion-only limits.")
-    check_cancel()
-    pa, smooth = ext["pressure_advance"], ext["smooth_time"]
-    sweep.send("SAVE_GCODE_STATE NAME=orca_pa_calibration")
-    try:
-        update("Preparing the toolhead, loading filament and wiping the nozzle.")
-        prepare_slot(sweep, state, recover_unassigned=direct or adaptive or find_max_flow)
-        check_cancel()
-        if find_max_flow:
-            result = flow_run.run(max_flow)
-        elif adaptive:
-            points = measure_chute(sweep, conditions, stamp, direct_report, request, update, peak_limit)
-            result = {"candidate": None, "points": points,
-                      "complete_grid": len(points) == len(conditions) and all(p["pa"] is not None for p in points)}
-            direct_report["completed"] = True
-        elif direct:
-            measure_direct(sweep, direct_report["flows"], stamp, direct_report, update=update,
-                           diameter=diameter, extended_stroke=extended_stroke)
-            flows = direct_report["flows"]
-            rows, winner, limits, tie = rank_direct(direct_report["captures"], bands=tuple(flows))
-            if len(rows) < 2:
-                winner, reason = None, "insufficient_repeats"
-            else:
-                reason = "accepted" if winner else "lower_flow_limits"
-            candidate = winner["pa"] if winner else None
-            result = {"candidate": candidate, "assessment": {"reason": reason},
-                      "flow_sweeps": [{"peak_mm3_s": flow} for flow in flows.values()],
-                      "scores": rows, "selected_scores": winner["scores"] if winner else None,
-                      "lower_limits": limits, "peak_tie": tie}
-            if outer_only:
-                result["outer_wall_flow_mm3_s"] = max_flow
-            direct_report.update(result)
-            direct_report["completed"] = True
-        elif max_flow is None:
-            update("Measuring pressure and wiping the nozzle between pairs.")
-            result = sweep.run(preheated=True, nozzle_mm=nozzle_mm)
-        else:
-            update("Measuring pressure and wiping the nozzle between pairs.")
-            result = sweep.run(preheated=True, max_flow=max_flow, diameter=diameter, update=update,
-                               lower_flow=lower_flow, nozzle_mm=nozzle_mm)
-        check_cancel()
-    finally:
-        failure = sys.exc_info()[1]
-        idle_state = unverified_cleanup(sweep, failure)
-        retract_before_cooling(sweep, idle_state, *retraction(request))
-        cleanup = ["M104 S0"]
-        if find_max_flow:
-            cleanup.append("M400")
-        if direct or adaptive:
-            cleanup.append(limit_command(original_limits))
-        sweep.send(*cleanup, f"SET_PRESSURE_ADVANCE ADVANCE={pa:.12g} SMOOTH_TIME={smooth:.12g}",
-                   "RESTORE_GCODE_STATE NAME=orca_pa_calibration MOVE=0")
-        final_state = sweep.status()
-        final = final_state["extruder"]
-        if (final["target"], final["pressure_advance"], final["smooth_time"]) != (0, pa, smooth):
-            raise RuntimeError("Could not verify nozzle shutdown and restoration of the original pressure advance.")
-        sweep.park_after_purge(final_state)
-        if (((direct or adaptive) and motion_limits(final_state) != original_limits)
-                or ((direct or adaptive or find_max_flow) and final_state["heater_bed"]["target"])):
-            raise RuntimeError("Could not verify the original motion limits and bed heater state.")
-        if ((direct or adaptive) and (direct_report.get("captures") or direct_report.get("conditions")
-                                                  or direct_report.get("searches"))
-                or (flow_run and flow_run.started_capture)):
-            sweep.send(f"STOCK_PA_CAPTURE WINDOWS=4 NAME=orca_direct_handoff_{stamp}")
-            sweep.remove_capture(f"stock_pa_orca_direct_handoff_{stamp}.json")
-            final_state = sweep.status()
-            sweep.check_filament(final_state)
-            if final_state["toolhead"]["homed_axes"] != "xyz" or not final_state["k2_stock_pa_capture"]["samples"]:
-                raise RuntimeError("Could not verify homing and the stock reader after calibration.")
-            if direct or adaptive:
-                direct_report["stock_handoff"] = final_state["k2_stock_pa_capture"]
-        if direct or adaptive:
-            suffix = "chute_adaptive" if adaptive else "direct"
-            report_path = sweep.folder / f"{sweep.run_name}_{suffix}_summary.json"
-            report_path.write_text(json.dumps(direct_report, indent=2), encoding="utf-8")
-            if direct_report["completed"]:
-                result["report_file"] = str(report_path.resolve())
-
-    result.update(slot=f"1{slot}", material=material, nozzle_mm=nozzle_mm, temperature_c=sweep.temperature)
-    if not find_max_flow and not adaptive and result["candidate"] is not None:
-        record = {"schema": 1, "slot": result["slot"], "material": material,
-                  "material_code": sweep.material_code, "nozzle_mm": nozzle_mm,
-                  "temperature_c": sweep.temperature, "pressure_advance": result["candidate"],
-                  "validation": "pressure_sweep", "source": f"{sweep.run_name}_summary.json"}
-        if direct:
-            record.update(validation="continuous_pressure_sweep", source=Path(result["report_file"]).name)
-        if max_flow is not None:
-            record.update(max_flow_mm3_s=max_flow, filament_diameter_mm=diameter)
-        if lower_flow is not None:
-            record["lower_flow_mm3_s"] = lower_flow
-        if outer_only:
-            record["outer_wall_flow_mm3_s"] = max_flow
-        key = f"slot_{slot.lower()}_{material.lower()}"
-        if nozzle_mm != 0.4:
-            key = f"{key}_{nozzle_mm:g}mm"
-        sweep.read("/server/database/item", {"namespace": "k2_pa_calibration", "key": key, "value": record})
-    return result
-
-
-def run_job(host, output, request, cancel, update):
-    if request.get("kind") != "flow_then_pa":
-        return run_calibration(host, output, request, cancel, update)
-
-    update("Step 1 of 2. Measuring max flow.")
-    flow_request = {**request, "kind": "max_flow"}
-    flow = run_calibration(host, output, flow_request, cancel, lambda text: update("Max Flow · " + text))
-    result = {"max_flow": flow, "adaptive_pa": None, "pa_state": "skipped",
-              "pa_message": "Adaptive PA was skipped because Max Flow found no verified cutoff."}
-    measured = flow.get("recommended_mm3_s")
-    if measured is None:
-        return result
-
-    loops = cap_loops(request["loops"], measured)
-    adaptive_request = {**request, "kind": "adaptive_pa", "max_flow_mm3_s": measured, "loops": loops}
-    result["loops"] = loops
-    try:
-        loop_grid(adaptive_request)
-    except ValueError as error:
-        result["pa_message"] = f"Adaptive PA was skipped: capped at {measured:g} mm³/s, {error}"
-        return result
-    if cancel.is_set():
-        result.update(pa_state="canceled", pa_message="Adaptive PA was canceled before starting.")
-        return result
-
-    update(f"Step 2 of 2. Measuring Adaptive PA with wall flow capped at {measured:.4g} mm³/s.")
-    try:
-        adaptive = run_calibration(host, output, adaptive_request, cancel, lambda text: update("Adaptive PA · " + text))
-    except Cancelled as error:
-        result.update(pa_state="canceled", pa_message=str(error))
-    except Exception as error:
-        result.update(pa_state="failed", pa_message=str(error))
-    else:
-        result.update(adaptive_pa=adaptive, pa_state="complete", pa_message="")
-    return result
-
-
-def calibration_setup(host, output):
-    status = Sweep(host, output, "slots", "A").read(
-        "/printer/objects/query?box&extruder=nozzle_diameter&k2_stock_pa_capture=adapter_version")["result"]["status"]
+def calibration_setup(host):
+    """Every CFS unit 1 slot: its material, colour, whether Orca can calibrate it, and its probe ceiling."""
+    status = Moonraker(host).read(SLOT_QUERY)["result"]["status"]
     require_adapter(status)
     box = status["box"]
     nozzle_mm = status["extruder"]["nozzle_diameter"]
     if box["state"] != "connect":
         raise RuntimeError("CFS unit 1 is disconnected.")
     unit = box["T1"]
+    colors = unit.get("color_value") or []
     slots = []
     for index, letter in enumerate("ABCD"):
         address = f"1{letter}"
-        if box["map"].get("T" + address) != "T" + address:
-            continue
+        # Every slot is listed; Orca greys out those it cannot calibrate. A slot needs a known material
+        # and its own tool mapping (T1A to T1A, as the stock load commands use it).
         material = CFS_MATERIALS.get(unit["material_type"][index])
-        if material is None:
-            continue
-        limit = pa_peak_limit(letter, material, None, nozzle_mm)
+        mapped = box["map"].get("T" + address) == "T" + address
         slots.append({"slot": address, "material": material, "loaded": unit["filament"] == letter,
-                      "max_flow": True, "pa_peak_limit_mm3_s": limit})
+                      "usable": mapped and material is not None,
+                      "color": cfs_color(colors[index] if index < len(colors) else None),
+                      "max_flow_ceiling_mm3_s": probe_ceiling(letter, material, nozzle_mm) if material else None})
     return {"slots": slots, "nozzle_mm": nozzle_mm}
 
 
@@ -565,7 +196,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/slots":
             try:
-                setup = calibration_setup(self.server.host, self.server.output)
+                setup = calibration_setup(self.server.host)
             except (KeyError, IndexError, OSError, RuntimeError, ValueError) as error:
                 self.reply(503, {"message": str(error)})
             else:

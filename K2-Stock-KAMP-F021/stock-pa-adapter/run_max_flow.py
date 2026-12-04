@@ -1,13 +1,10 @@
 """Find the K2's servo-current threshold with short, individually measured flow steps."""
 
-import json
 import math
 import statistics
-from uuid import uuid4
 
 from flow_model import FlowModel, cutoff, fit_line
 from materials import MATERIAL_TYPES, family, lookup
-from run_short_pa_sweep import download_capture
 
 
 COMMAND = "STOCK_PA_DIRECT_CURRENT_FLOW"
@@ -25,15 +22,6 @@ DEFAULT_CEILINGS = {.4: 40, .6: 48}
 NO_MODEL_STEP = 10
 MIN_FIT_SPREAD = 5
 MODEL_FILE = "flow_model.json"
-# Probes extrude into the purge chute, where the stock wipe cleans the nozzle between steps.
-WIPE = ("BOX_NOZZLE_CLEAN", "BOX_GO_TO_EXTRUDE_POS")
-
-
-def check_chute(sweep):
-    state = sweep.status()
-    sweep.check_position(state)
-    sweep.check_filament(state)
-
 
 def probe_ceiling(slot, material, nozzle_mm=.4):
     if slot not in ("A", "B", "C", "D") or material not in MATERIAL_TYPES:
@@ -160,29 +148,29 @@ class UnusableCurrent(ValueError):
 
 
 class MaxFlowRun:
-    def __init__(self, sweep, diameter, update, extruder, *, nozzle_mm=.4):
-        self.sweep = sweep
+    """Probe the extruder's servo current in the purge chute, one bounded step at a time, wiping between."""
+
+    def __init__(self, printer, diameter, update, extruder, *, nozzle_mm=.4):
+        self.printer = printer
         self.diameter = diameter
         self.update = update
         self.nozzle_mm = nozzle_mm
-        self.ceiling = probe_ceiling(sweep.slot, sweep.material, nozzle_mm)
+        self.ceiling = probe_ceiling(printer.slot, printer.material, nozzle_mm)
         check_extrusion_limits(diameter, extruder, self.ceiling, STEP_SECONDS)
-        self.started_capture = False
 
     def probe(self, report, name, flow):
-        sweep = self.sweep
-        sweep.check_cancel()
-        if self.started_capture:
+        printer = self.printer
+        printer.check_cancel()
+        if report["strokes"]:
             self.update("Wiping the nozzle at the purge chute.")
-            sweep.send(*WIPE, f"M109 S{sweep.temperature}", "M400", timeout=130)
-            check_chute(sweep)
+            printer.wipe()
         self.update(f"Probing {flow} mm³/s for {STEP_SECONDS} seconds. Cancel takes effect after this step.")
         filename = f"stock_pa_direct_{name}.json"
-        self.started_capture = True
-        sweep.send(f"{COMMAND} NAME={name} FLOW={flow} SLOT={sweep.slot} MATERIAL={sweep.material}"
-                   f" TEMPERATURE={sweep.temperature} DIAMETER={self.diameter:.8f}", timeout=45)
-        data = download_capture(sweep, filename, timeout=15)
-        sweep.check_cancel()
+        report["strokes"] += 1
+        printer.send(f"{COMMAND} NAME={name} FLOW={flow} SLOT={printer.slot} MATERIAL={printer.material}"
+                     f" TEMPERATURE={printer.temperature} DIAMETER={self.diameter:.8f}", timeout=45)
+        data = printer.download_capture(filename, timeout=15)
+        printer.check_cancel()
         if data.get("mode") != "servo_current":
             raise UnusableCurrent(flow)
         try:
@@ -198,50 +186,43 @@ class MaxFlowRun:
             raise UnusableCurrent(flow)
         return iq
 
-    def run(self, preset):
-        sweep = self.sweep
-        name = f"maxflow_{uuid4().hex[:12]}"
-        model = FlowModel(sweep.folder / MODEL_FILE)
-        prior = model.predict(sweep.material, self.nozzle_mm, sweep.temperature)
-        report = {
-            "slot": f"1{sweep.slot}", "material": sweep.material, "nozzle_mm": self.nozzle_mm,
-            "temperature_c": sweep.temperature, "preset_mm3_s": preset,
-            "start_mm3_s": START_FLOW, "planned_min_mm3_s": MIN_FLOW,
+    def run(self, preset, report=None, stamp="t"):
+        """Search for the cutoff and fill report (a new one if None); the caller saves it."""
+        printer = self.printer
+        model = FlowModel(printer.folder / MODEL_FILE)
+        prior = model.predict(printer.material, self.nozzle_mm, printer.temperature)
+        report = {"strokes": 0} if report is None else report
+        report.update({
+            "preset_mm3_s": preset, "start_mm3_s": START_FLOW, "planned_min_mm3_s": MIN_FLOW,
             "planned_max_mm3_s": self.ceiling, "tested_through_mm3_s": 0,
             "algorithm": "servo_current_threshold", "search": "adaptive", "step_seconds": STEP_SECONDS,
             "measurement_seconds": 8, "max_probes": MAX_PROBES,
-            "current_cutoff": CURRENT_CUTOFF, "boundary_mm3_s": None, "recommended_mm3_s": None,
-            "steps": [], "capture": f"{name}_summary.json",
-        }
-        if prior:
-            report["prediction"] = {"source": "model", "intercept": prior[0], "iq_per_mm3_s": prior[1],
-                                    "cutoff_mm3_s": cutoff(*prior)}
-        else:
-            report["prediction"] = {"source": "two_point"}
-
+            "current_cutoff": CURRENT_CUTOFF, "boundary_mm3_s": None, "recommended_mm3_s": None, "steps": [],
+            "prediction": ({"source": "model", "intercept": prior[0], "iq_per_mm3_s": prior[1],
+                            "cutoff_mm3_s": cutoff(*prior)} if prior else {"source": "two_point"}),
+        })
         measured = []
 
         def probe(flow):
-            iq = self.probe(report, f"{name}_{len(measured) + 1}", flow)
+            iq = self.probe(report, f"{printer.slot.lower()}_mf_{stamp}_{len(measured) + 1}", flow)
             measured.append((flow, iq))
             return iq
 
         try:
             self.update("Extruding into the purge chute. Keep the chute clear.")
-            check_chute(sweep)
-            sweep.check_cancel()
-            sweep.send("SET_PRESSURE_ADVANCE ADVANCE=0", "M400")
+            state = printer.status()
+            printer.check_position(state)
+            printer.check_filament(state)
+            printer.check_cancel()
+            printer.send("SET_PRESSURE_ADVANCE ADVANCE=0", "M400")
             report.update(search_current(probe, self.ceiling, prior))
         except UnusableCurrent as exc:
             report.update(reason="unusable_current", unusable_flow_mm3_s=exc.flow)
         except Exception as exc:
             report.update(reason="interrupted", error=str(exc))
             raise
-        finally:
-            (sweep.folder / report["capture"]).write_text(json.dumps(report, indent=2), encoding="utf-8")
         if report["reason"] in ("current_cutoff", "unbracketed_current", "current_below_threshold"):
-            line = model.add_run(sweep.material, self.nozzle_mm, sweep.temperature, measured)
+            line = model.add_run(printer.material, self.nozzle_mm, printer.temperature, measured)
             if line:
                 report["measured_line"] = {"intercept": line[0], "iq_per_mm3_s": line[1]}
-                (sweep.folder / report["capture"]).write_text(json.dumps(report, indent=2), encoding="utf-8")
         return report

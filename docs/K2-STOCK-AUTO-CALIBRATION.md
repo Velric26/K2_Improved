@@ -14,26 +14,29 @@ Auto Calibrations reads the active Orca printer preset and requires the K2 to re
 
 All three calibrations accept any material in the K2’s CFS material list: PLA, PLA-CF, PLA-GF, PETG, PETG-CF, PETG-GF, PET, PET-CF, ABS, ABS-CF, ABS-GF, ABS-FR, ASA, PA, PA-CF, PC-CF, PP, PVA, BVOH and TPU (Creality does not support TPU in the CFS, so it is only listed). The CFS reports each spool as a material code (`0` plus the id in Creality’s `material_database.json`). The companion maps the code to its type, and the slot list shows only slots whose type equals the filament preset’s **Filament type**. If no slot matches, the dialog shows the type each slot reports. The nozzle temperature always comes from the filament preset and must lie inside its range.
 
-Only **PETG** and **ABS** have settings measured on this K2. Blends (for example PETG-GF or ABS-FR) use the settings of their base material. The rest start from estimates until they have their own runs:
+Only the Max Flow probe ceiling depends on the material. **PETG** and **ABS** are measured on this K2; blends (for example PETG-GF or ABS-FR) use their base material, and the rest use the hardware ceiling:
 
-| Setting | PETG | ABS | PLA | Others |
-|---|---|---|---|---|
-| Auto PA first candidates | 0.055–0.075 | 0.040–0.060 | 0.030–0.050 (estimate) | 0.040–0.060 (estimate) |
-| Auto Max Flow highest probe, 0.4 / 0.6 mm | 29 / 29 mm³/s (+1 in slot C) | 40 / 48 mm³/s | 40 / 48 mm³/s | 40 / 48 mm³/s |
+| Auto Max Flow highest probe | PETG | ABS | Others |
+|---|---|---|---|
+| 0.4 / 0.6 mm nozzle | 29 / 29 mm³/s (+1 in slot C) | 40 / 48 mm³/s | 40 / 48 mm³/s |
 
-The Max Flow search still stops at the material’s own current cutoff, so the higher ceiling only allows more probes above it. Auto PA refines in 0.0025 and 0.0005 steps around the best first candidate. If a new material’s best PA sits at the edge of its first candidates, set a measured centre in [materials.py](../K2-Stock-KAMP-F021/stock-pa-adapter/materials.py). Adaptive PA starts each search at the preset PA and searches 0.0100–0.1500, so it needs nothing per material.
+The Max Flow search still stops at the material’s own current cutoff, so the higher ceiling only allows more probes above it. The same ceiling caps the chute flows of Auto PA and Adaptive PA. Both PA calibrations start at the filament preset’s PA and search 0.0100–0.1500, so they need nothing per material.
 
-If the companion is stopped, launch again with the same arguments and `-CompanionOnly`, then use **Refresh presets and slots** in Orca. The launcher also replaces an idle companion that still runs older code. The launcher stores new reports under `%LOCALAPPDATA%\K2AutoPA\reports`. The printer writes each capture to its config folder; the companion deletes it there once the copy is saved on the PC. Companions before December 4, 2026 left them on the printer: [`python clean_printer_captures.py --printer <ip>`](../K2-Stock-KAMP-F021/stock-pa-adapter/clean_printer_captures.py) copies any missing ones to `reports\printer-captures`, and the same command with `--delete` then removes them from the printer. [Plugin](../K2-Orca-CFS/k2_calibration_plugin.py) · [Companion](../K2-Stock-KAMP-F021/stock-pa-adapter/orca_auto_pa.py)
+If the companion is stopped, launch again with the same arguments and `-CompanionOnly`, then use **Refresh presets and slots** in Orca. The launcher also replaces an idle companion that still runs older code. The launcher stores new reports under `%LOCALAPPDATA%\K2AutoPA\reports`, one `<material>_<slot>_<time>_<calibration>_summary.json` per run. The printer writes each capture to its config folder; the companion deletes it there once the copy is saved on the PC. Companions before December 4, 2026 left them on the printer: [`python clean_printer_captures.py --printer <ip>`](../K2-Stock-KAMP-F021/stock-pa-adapter/clean_printer_captures.py) copies any missing ones to `reports\printer-captures`, and the same command with `--delete` then removes them from the printer. [Plugin](../K2-Orca-CFS/k2_calibration_plugin.py) · [Companion](../K2-Stock-KAMP-F021/stock-pa-adapter/orca_auto_pa.py)
 
-## Auto PA targets and scoring
+## Auto PA
 
-- **Standalone Auto PA** calculates one target from the active process preset’s outer-wall speed, outer-wall width, and layer height at a **1.00** flow ratio. The selected filament’s Max volumetric speed caps the target and supplies it when Orca sets outer-wall speed automatically. For example, a 0.42 mm outer wall at 200 mm/s with a 0.20 mm layer yields **15.08 mm³/s** before the filament cap.
-- Standalone scoring uses the worse of the median speedup and slowdown pressure errors across two usable repeats. The lower PA wins when this score is within **0.005** of the best score or within the measured repeat variation, whichever is larger.
-- Auto PA sweeps in **0.0050** steps, then check the leader’s neighbors at **±0.0025** and **±0.0005**.
+- **Target.** Auto PA calculates one flow from the active process preset’s outer-wall speed, outer-wall width, and layer height at a **1.00** flow ratio. The selected filament’s Max volumetric speed caps it and supplies it when Orca sets outer-wall speed automatically. For example, a 0.42 mm outer wall at 200 mm/s with a 0.20 mm layer yields **15.08 mm³/s** before the filament cap. Flows below 6 mm³/s are measured at 6.
+- **Search.** Auto PA is one chute search at that flow, the same search Adaptive PA runs per flow (below). It starts at the filament preset’s PA, tests ±0.005 and ±0.010, widens in 0.005 steps while the best value sits at the edge, then refines at ±0.0025 and ±0.0005.
+- **Scoring.** Each stroke scores the speedup and slowdown edges: the pressure’s RMS distance from its new plateau over 0.4 s, as a fraction of the step. A candidate’s score is the worse of its two median edge scores across two repeats. The lower PA wins when its score is within **0.005** of the best or within the measured repeat variation, whichever is larger. A result needs a better-scored candidate on each side, or the best score at the 0.1500 limit.
 
-The continuous pressure reader timestamps samples on the MCU motion clock. When any calibration ends, the companion retracts while the nozzle is still hot, restores the previous PA and motion settings, shuts off the hotend, parks clear of the purge chute, and checks the stock pressure reader. [Scoring code](../K2-Stock-KAMP-F021/stock-pa-adapter/run_direct_pa_refinement.py) · [Printer-side reader](../K2-Stock-KAMP-F021/stock-pa-adapter/k2_stock_pa_direct.py)
+The continuous pressure reader timestamps samples on the MCU motion clock. [Search](../K2-Stock-KAMP-F021/stock-pa-adapter/chute_pa.py) · [Scoring](../K2-Stock-KAMP-F021/stock-pa-adapter/scoring.py) · [Printer-side reader](../K2-Stock-KAMP-F021/stock-pa-adapter/k2_stock_pa_direct.py)
+
+Every calibration shares one setup and cleanup ([session.py](../K2-Stock-KAMP-F021/stock-pa-adapter/session.py)). Before heating, it checks that the K2 is idle with the heaters off, the nozzle size, the adapter version, the CFS slot, and that every planned stroke fits the printer’s extrusion limits. Afterwards it retracts while the nozzle is still hot, shuts off the hotend, restores the previous PA, smooth time and motion limits and checks them, parks clear of the purge chute, and checks the stock pressure reader.
 
 ### Earlier two-flow PA reference runs
+
+Until December 2026, Auto PA searched a fixed window of five candidates around a per-material centre, at two flows. The last commit with that search is `bd9c07f`.
 
 Flow peaks are in mm³/s. Score pairs list **speedup / slowdown**, with lower scores better. Each linked JSON keeps all candidate scores and raw stroke filenames.
 
@@ -52,11 +55,11 @@ The 0.6 mm run used all three refinement stages, down to **0.0005**. Its two ban
 **Auto Adaptive PA** and **Max Flow, then Auto Adaptive PA** take the real flow, speed and acceleration of each feature from the active process preset: outer and inner wall, slowed outer wall (small-perimeter speed), sparse and internal solid infill, and gap fill only when an acceleration would otherwise have a single flow. Orca ignores an acceleration with a single flow, so a feature pair is left out when its two flows match, and the dialog says so before the run. Everything is measured in the purge chute, with no bed heating and no printing.
 
 - **Acceleration is left out.** A chute ramp test on PETG (slot 1B, 240 °C, 0.4 mm nozzle) slowed the flow ramp to match 1,000, 5,000 and 12,000 mm/s² lines and compared it with the instant stroke. At 20 mm³/s the best PA stayed at 0.061–0.066 at every ramp except 1,000 mm/s², whose curve was flat from 0.065 to 0.085. At 12 mm³/s it rose to 0.075–0.085+ with no ramp trend. The chute PA follows the flow, not the acceleration. The test is [run_chute_ramp_test.py](../K2-Stock-KAMP-F021/stock-pa-adapter/run_chute_ramp_test.py).
-- **One search per flow.** Loop flows within 2.5 mm³/s share one search at their mean flow. Flows are raised to at least 6 mm³/s, which still gives a scorable pressure step, and capped at the slot’s Auto PA peak limit. Each search uses the normal chute stroke (slow → peak → slow at 55 %). It starts at the preset PA, then tests ±0.005 and ±0.010 and widens in 0.005 steps while the best value sits at the edge. It refines at ±0.0025 and ±0.0005 and keeps to 0.0100–0.1500. Every candidate is stroked twice, and the stock nozzle wipe runs after every second stroke.
+- **One search per flow.** Loop flows within 2.5 mm³/s share one search at their mean flow. Flows are raised to at least 6 mm³/s, which still gives a scorable pressure step, and capped at the slot’s Max Flow probe ceiling. Each search uses the normal chute stroke (slow → peak → slow at 55 %). It starts at the preset PA, then tests ±0.005 and ±0.010 and widens in 0.005 steps while the best value sits at the edge. It refines at ±0.0025 and ±0.0005 and keeps to 0.0100–0.1500. Every candidate is stroked twice, and the stock nozzle wipe runs after every second stroke.
 - **Every loop at a flow takes that flow’s PA.** The Orca model rows are PA, the loop’s own flow and its acceleration, so Orca still has two flows per acceleration. The result lists the chute flow behind each row.
 - **Repeatability.** Chute results for one condition varied by about ±0.006 between days (0.053 and 0.065 at 20 mm³/s), which is larger than any acceleration effect found.
 
-The report is saved as `<material>_<slot>_short<time>_chute_adaptive_summary.json`. [Runner](../K2-Stock-KAMP-F021/stock-pa-adapter/run_chute_adaptive_pa.py)
+The report keeps every search with its candidate scores and stroke files. [Calibrations](../K2-Stock-KAMP-F021/stock-pa-adapter/calibrations.py) · [Search](../K2-Stock-KAMP-F021/stock-pa-adapter/chute_pa.py)
 
 ### Removed: printed-tower Adaptive PA
 

@@ -21,12 +21,20 @@ The launcher installs **K2 Calibration** into the Orca data directory and starts
 
 To start the companion automatically, run `.\K2-Orca-CFS\Install-K2-Companion-Autostart.ps1 -PrinterAddress 192.0.2.10` once. It stores the address and registers a logon task that restarts the companion within 15 minutes if it stops. Run it again with `-Uninstall` to remove it.
 
-Calibration constants (material codes, flow ceilings and test plans) live only in the PC companion. The printer adapter checks hardware bounds: the 150–300 °C nozzle range and the live extruder limits.
+Calibration constants (material codes, flow ceilings and test plans) live only in the PC companion. The printer adapter checks hardware bounds: the 150–300 °C nozzle range and the live extruder limits. The companion's code, in the adapter folder:
+
+- `orca_auto_pa.py`: the loopback HTTP API Orca talks to.
+- `calibrations.py`: request checks and the calibrations Orca can start.
+- `session.py`: the checks before heating and the verified cleanup every calibration shares.
+- `chute_pa.py` and `scoring.py`: the PA search in the purge chute and how each stroke is scored.
+- `run_max_flow.py` and `flow_model.py`: the Max Flow search and its per-material current model.
+- `printer.py`: the Moonraker client and the printer checks and stock moves.
+- `k2_stock_pa_*.py`: the printer extras.
 
 Each part checks one version number:
 
 - **Plugin and companion:** the companion’s `/health` reports its `api` version and a `build` hash of its code. The plugin requires the same API version (`REQUIRES_API`).
-- **Companion and printer adapter:** the adapter reports `adapter_version` in its `k2_stock_pa_capture` status. The companion requires the version it was written for (`ADAPTER_VERSION` in `run_short_pa_sweep.py`).
+- **Companion and printer adapter:** the adapter reports `adapter_version` in its `k2_stock_pa_capture` status. The companion requires the version it was written for (`ADAPTER_VERSION` in `printer.py`).
 - **Launcher:** it restarts an idle companion whose build differs from the code on disk. A busy companion keeps running until its calibration ends.
 
 Raise the matching number when a change needs both sides; the tests fail while the two copies differ.

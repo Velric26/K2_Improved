@@ -20,7 +20,7 @@ import orca
 
 COMPANION_PORT = 8766
 # The companion API this plugin speaks (API_VERSION in orca_auto_pa.py).
-REQUIRES_API = 1
+REQUIRES_API = 2
 MODES = {"max_flow": "Auto Max Flow", "pressure_advance": "Auto PA",
          "flow_then_pa": "Max Flow then Auto Adaptive PA", "adaptive_pa": "Auto Adaptive PA"}
 
@@ -37,6 +37,29 @@ PAGE = """<!doctype html>
   .fields { display: grid; gap: 12px; grid-template-columns: 2fr 1fr; }
   label { display: grid; gap: 5px; min-width: 0; }
   select { width: 100%; }
+  .picker { position: relative; display: block; }
+  .picker select.colored { padding-left: 30px; }
+  .swatch { position: absolute; left: 9px; top: 50%; width: 14px; height: 14px; margin-top: -7px;
+            border-radius: 3px; box-shadow: 0 0 0 1px rgba(128, 128, 128, .7); pointer-events: none; }
+  /* Chromium 135+ (Orca's WebView2) lets the open list show each entry's colour square too. */
+  .option-swatch { display: none; }
+  @supports (appearance: base-select) {
+    .picker select, .picker select::picker(select) { appearance: base-select; }
+    .picker select { padding: 5px 8px; border: 1px solid rgba(128, 128, 128, .6); border-radius: 4px;
+                     background: Field; color: FieldText; font: inherit; }
+    .picker select.colored { padding-left: 30px; }
+    .picker select::picker(select) { margin-top: 2px; padding: 3px 0; border: 1px solid rgba(128, 128, 128, .6);
+                                     border-radius: 4px; background: Canvas; color: CanvasText; }
+    .picker option { display: flex; align-items: center; gap: 8px; padding: 4px 9px; }
+    .picker option::checkmark { display: none; }
+    .picker option:checked { font-weight: 600; }
+    .picker option:not(:disabled):hover, .picker option:not(:disabled):focus-visible {
+      background: Highlight; color: HighlightText; }
+    .picker option:disabled { opacity: .45; }
+    .option-swatch { display: inline-block; flex: none; width: 13px; height: 13px; border-radius: 3px;
+                     box-shadow: 0 0 0 1px rgba(128, 128, 128, .7); }
+    .option-swatch.none { visibility: hidden; }
+  }
   h2.group { font-size: 13px; font-weight: 600; margin: 18px 0 8px; opacity: .75; }
   .actions { display: grid; gap: 8px; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: stretch; }
   .actions button { padding: 8px 10px; line-height: 1.35; text-align: center; }
@@ -52,8 +75,8 @@ PAGE = """<!doctype html>
   <h1>Auto Calibrations</h1>
   <p id="printer">Connecting to the K2 companion…</p>
   <div class="fields">
-    <label>Orca filament preset<select id="preset" aria-describedby="preset-note"></select></label>
-    <label>CFS slot<select id="slot"></select></label>
+    <label>Orca filament preset<span class="picker"><span class="swatch" id="preset-color" hidden></span><select id="preset" aria-describedby="preset-note"></select></span></label>
+    <label>CFS slot<span class="picker"><span class="swatch" id="slot-color" hidden></span><select id="slot"></select></span></label>
   </div>
   <p id="preset-note" hidden></p>
   <h2 class="group">Calibrate</h2>
@@ -79,31 +102,53 @@ PAGE = """<!doctype html>
   const send = (type, extra={}) => window.orca.postMessage({type, ...extra});
   let state = {profiles: [], slots: [], busy: true};
   const chosenPreset = () => state.profiles.find(p => p.name === el('preset').value);
+  const isColor = color => /^#[0-9a-f]{6}$/i.test(color || '');
+  function entry(label, value, color) {
+    // A dropdown entry with its colour square; engines without customizable selects show the text only.
+    const option = new Option(label, value);
+    const square = document.createElement('span');
+    square.className = 'option-swatch' + (isColor(color) ? '' : ' none');
+    if (isColor(color)) square.style.background = color;
+    option.prepend(square);
+    return option;
+  }
+  function paint(id, color) {
+    // The square in a dropdown shows the colour of the chosen filament preset or CFS spool.
+    const valid = isColor(color);
+    el(id + '-color').hidden = !valid;
+    el(id + '-color').style.background = valid ? color : '';
+    el(id).classList.toggle('colored', valid);
+  }
+  // A slot can be chosen when the CFS can feed it and it holds the preset's filament type.
+  const fits = (s, preset) => Boolean(preset && !preset.issue && s.usable && s.material === preset.material);
   function updateSlots(previous) {
     const preset = chosenPreset();
-    const slots = preset && !preset.issue ? state.slots.filter(s => s.material === preset.material) : [];
     let note = preset?.issue || '';
-    if (preset && !preset.issue && state.printer && !slots.length) {
-      const loaded = state.slots.map(s => s.slot + ' ' + s.material).join(', ');
-      note = 'No CFS slot in unit 1 holds ' + preset.material + '.' +
-             (loaded ? ' The CFS reports ' + loaded + '.' : '');
+    if (preset && !preset.issue && state.printer && !state.slots.some(s => fits(s, preset))) {
+      note = 'No CFS slot in unit 1 holds ' + preset.material + '.';
     }
     el('preset-note').textContent = note;
     el('preset-note').hidden = !note;
     el('slot').replaceChildren();
-    el('slot').add(new Option('Select a CFS slot', ''));
-    for (const s of slots) {
-      el('slot').add(new Option(s.slot + ' · ' + s.material + (s.loaded ? ' · Loaded' : ''), s.slot));
+    el('slot').add(entry('Select a CFS slot', '', null));
+    // Every slot is listed; those that do not fit are greyed out and cannot be selected.
+    for (const s of state.slots) {
+      const label = s.slot + ' · ' + (s.material || 'Unknown material') +
+                    (s.loaded ? ' · Loaded' : '') + (s.material && !s.usable ? ' · Unavailable' : '');
+      const option = entry(label, s.slot, s.color);
+      option.disabled = !fits(s, preset);
+      el('slot').add(option);
     }
-    if (slots.some(s => s.slot === previous)) el('slot').value = previous;
+    if (state.slots.some(s => s.slot === previous && fits(s, preset))) el('slot').value = previous;
     updateButtons();
   }
   function updateButtons() {
     const slot = state.slots.find(s => s.slot === el('slot').value);
     const preset = chosenPreset();
-    const ready = !state.busy && state.calibration_supported && state.printer &&
-      slot && preset && !preset.issue && slot.material === preset.material;
-    const flow = ready && slot.max_flow;
+    const ready = !state.busy && state.calibration_supported && state.printer && slot && fits(slot, preset);
+    paint('preset', preset?.color);
+    paint('slot', slot?.color);
+    const flow = ready;
     el('flow').disabled = !flow;
     el('pa').disabled = !ready;
     el('adaptive').disabled = !ready;
@@ -131,7 +176,7 @@ PAGE = """<!doctype html>
     el('preset').replaceChildren();
     for (const p of state.profiles) {
       const temperature = p.temperature ? ' · ' + p.temperature + ' °C' : '';
-      el('preset').add(new Option(p.name + temperature, p.name));
+      el('preset').add(entry(p.name + temperature, p.name, p.color));
     }
     if (state.profiles.some(p => p.name === oldPreset)) el('preset').value = oldPreset;
     else if (state.default_preset) el('preset').value = state.default_preset;
@@ -207,6 +252,17 @@ def get_profile(bundle, name):
     return calibration_profile(preset, bundle.filaments.edited_preset())
 
 
+def filament_color(preset):
+    """The preset's filament colour as #rrggbb, or None when it has none."""
+    try:
+        value = scalar(preset.config_value("filament_colour"))
+    except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
+        return None
+    if isinstance(value, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?", value.strip()):
+        return value.strip()[:7].lower()
+    return None
+
+
 def list_profiles(bundle):
     collection = bundle.filaments
     edited = collection.edited_preset()
@@ -219,11 +275,13 @@ def list_profiles(bundle):
         try:
             profile = calibration_profile(preset, edited)
         except ValueError as error:
-            profiles.append({"name": preset.name, "issue": str(error)})
+            profiles.append({"name": preset.name, "issue": str(error), "color": filament_color(preset)})
         except (TypeError, IndexError, OverflowError):
-            profiles.append({"name": preset.name, "issue": "Check the saved temperature, diameter and max flow settings."})
+            profiles.append({"name": preset.name, "issue": "Check the saved temperature, diameter and max flow settings.",
+                             "color": filament_color(preset)})
         else:
-            profiles.append({key: profile[key] for key in ("name", "material", "temperature", "adaptive")})
+            profiles.append({**{key: profile[key] for key in ("name", "material", "temperature", "adaptive")},
+                             "color": filament_color(preset)})
     profiles.sort(key=lambda p: p["name"].casefold())
     ready = [p["name"] for p in profiles if not p.get("issue")]
     default = next((name for name in assigned if name in ready), ready[0] if ready else None)
@@ -362,22 +420,22 @@ def selected_nozzle(bundle, printer=None):
 def request_for(mode, profile, slot, printer, nozzle, outer, inner, *, loops=None):
     if mode not in MODES:
         raise ValueError("Choose a calibration.")
+    if not slot.get("usable"):
+        raise ValueError("The CFS cannot feed this slot for a calibration. Choose another slot.")
     if slot["material"] != profile["material"]:
         raise ValueError("The CFS material needs to match the filament preset.")
-    if mode in ("max_flow", "flow_then_pa") and not slot["max_flow"]:
-        raise ValueError("Max Flow is not available for this CFS slot.")
     payload = {"kind": mode, "printer": printer, "slot": slot["slot"], "material": profile["material"],
                "temperature_c": profile["temperature"], "nozzle_mm": nozzle,
                "filament_diameter_mm": profile["diameter"], "max_flow_mm3_s": profile["flow"]}
     if mode == "pressure_advance":
         max_flow = profile["flow"]
         peak = min(outer or max_flow, max_flow)
-        limit = slot.get("pa_peak_limit_mm3_s")
+        limit = slot.get("max_flow_ceiling_mm3_s")
         if limit is None or peak > limit:
             allowed = f"up to {limit:g} mm³/s" if limit is not None else "no flow"
             raise ValueError(f"The outer wall requests {peak:g} mm³/s. Auto PA supports {allowed} "
                              f"at {profile['temperature']} °C for {profile['material']} in CFS {slot['slot']}.")
-        payload.update(reader="continuous", max_flow_mm3_s=peak)
+        payload.update(max_flow_mm3_s=peak, pa_seed=float(profile["pa"]))
     elif mode in ("adaptive_pa", "flow_then_pa"):
         payload.update(loops=loops, pa_seed=float(profile["pa"]))
     return payload
@@ -390,8 +448,6 @@ def describe_adaptive(result):
     for point in result["points"]:
         label = (f"{LOOP_LABELS.get(point['feature'], point['feature'])} · {point['acceleration']:g} mm/s² · "
                  f"target {point['flow']:.4g} mm³/s")
-        if point.get("observed_flow") is not None:
-            label += f" · recorded {point['observed_flow']:.4g} mm³/s"
         if point.get("chute_flow") is not None:
             label += f" · chute {point['chute_flow']:.4g} mm³/s"
         if point["pa"] is None:
@@ -447,8 +503,8 @@ def describe_result(mode, result, request):
                           f"{flow['below_cutoff_mm3_s']:g} mm³/s: median |Iq| {flow['below_cutoff_median_abs_iq']:.5g} (below 1.0)",
                           f"{cutoff:g} mm³/s: median |Iq| {flow['boundary_median_abs_iq']:.5g} (at or above 1.0)"])
             changes["filament_max_volumetric_speed"] = f"{cutoff:g}"
-        if flow.get("capture"):
-            lines.append(f"Flow report: {flow['capture']}")
+        if flow.get("report_file"):
+            lines.append(f"Flow report: {flow['report_file']}")
     if mode == "flow_then_pa":
         adaptive = result.get("adaptive_pa")
         if adaptive is None:
@@ -467,11 +523,10 @@ def describe_result(mode, result, request):
             lines.append(f"Pressure advance: {candidate:.4f}")
             changes.update(pressure_advance=f"{candidate:.6g}", enable_pressure_advance="1")
             scores = pa.get("selected_scores")
-            if scores and len(scores) == 2:
+            if scores:
                 lines.append(f"Outer-wall scores: speedup {scores[0]:.4f}, slowdown {scores[1]:.4f}")
-            elif scores and len(scores) == 4:
-                lines.append(f"Lower flow scores: speedup {scores[0]:.4f}, slowdown {scores[1]:.4f}")
-                lines.append(f"Higher flow scores: speedup {scores[2]:.4f}, slowdown {scores[3]:.4f}")
+            if pa.get("capped"):
+                lines.append("PA LIMIT REACHED: the best PA lies at or beyond the 0.1500 search limit.")
         if pa.get("report_file"):
             lines.append(f"PA report: {pa['report_file']}")
     return "\n".join(lines), changes
@@ -575,7 +630,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
             loops, notes = feature_loops(bundle, nozzle, profile["flow"])
         elif mode == "flow_then_pa":
             # The measured Max Flow caps these targets once step 1 finishes.
-            loops, notes = feature_loops(bundle, nozzle, slot["pa_peak_limit_mm3_s"])
+            loops, notes = feature_loops(bundle, nozzle, slot["max_flow_ceiling_mm3_s"])
         payload = request_for(mode, profile, slot, self.health["printer"], nozzle, outer, inner, loops=loops)
         # Printer retraction, overridden by the filament where it does, for every calibration. It stays out of
         # the profile, which Apply compares against the preset to confirm nothing changed.

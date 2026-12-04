@@ -13,7 +13,7 @@ from .k2_stock_pa_zip import unzip_data
 
 PRESSURE_REPLY = "resault_prtouch_pres"
 # Raise with any change to these extras; the PC companion requires the same number.
-ADAPTER_VERSION = 1
+ADAPTER_VERSION = 2
 
 
 class StockPressureCapture:

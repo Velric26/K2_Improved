@@ -1,21 +1,13 @@
-import json
 import math
 import re
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from orca_auto_pa import check_request, run_calibration, run_job
+from printer import Printer
 from run_max_flow import COMMAND, MAX_PROBES, MIN_FLOW, STEP_SECONDS, MaxFlowRun, probe_ceiling, search_current
-
-
-EXTRUDER = {"filament_diameter": 1.75, "max_extrude_only_velocity": 212.86,
-            "max_extrude_only_distance": 1000}
-PAYLOAD = {"printer": "192.0.2.118", "slot": "1D", "material": "ABS", "temperature_c": 280,
-           "nozzle_mm": .4, "kind": "max_flow", "max_flow_mm3_s": 31, "filament_diameter_mm": 1.75}
-ADAPTER = {"adapter_version": 1}
+from test_fakes import EXTRUDER, FakeMoonraker
 
 
 def capture(flows, iq):
@@ -41,9 +33,6 @@ class MaxFlowTest(unittest.TestCase):
             MaxFlowRun(sweep, 2.85, Mock(), EXTRUDER)
         with self.assertRaisesRegex(RuntimeError, "extrusion-only"):
             MaxFlowRun(sweep, 1.75, Mock(), {**EXTRUDER, "max_extrude_only_distance": 260})
-        self.assertEqual(check_request({**PAYLOAD, "slot": "1C"}, PAYLOAD["printer"]), ("C", "ABS"))
-        with self.assertRaisesRegex(ValueError, "positive"):
-            check_request({**PAYLOAD, "max_flow_mm3_s": None}, PAYLOAD["printer"])
 
     def test_without_a_model_two_points_set_the_line(self):
         # Current rises .03 per mm³/s and crosses 1.0 at 33.3.
@@ -98,8 +87,8 @@ class MaxFlowTest(unittest.TestCase):
         self.assertEqual(result["below_cutoff_median_abs_iq"], .99995)
 
     def test_run_uses_and_updates_the_saved_model(self):
-        with tempfile.TemporaryDirectory() as folder, patch("run_max_flow.check_chute"):
-            sweep = Mock(folder=Path(folder), slot="C", material="ABS", temperature=250)
+        with tempfile.TemporaryDirectory() as folder:
+            sweep = Printer(FakeMoonraker(loaded="C"), "C", "ABS", 250, Path(folder))
             first = MaxFlowRun(sweep, 1.75, Mock(), EXTRUDER, nozzle_mm=.6)
             line = lambda flow: .035 * flow - .0675  # crosses 1.0 at 30.5
             with patch.object(first, "probe", side_effect=lambda _r, _n, flow: line(flow)):
@@ -116,147 +105,33 @@ class MaxFlowTest(unittest.TestCase):
             self.assertEqual(again["recommended_mm3_s"], 31)
 
     def test_run_sends_one_bounded_probe_at_a_time_and_saves_captures(self):
-        with tempfile.TemporaryDirectory() as folder, patch("run_max_flow.check_chute") as move:
-            sweep = Mock(folder=Path(folder), slot="A", material="PETG", temperature=240)
+        with tempfile.TemporaryDirectory() as folder:
+            fake = FakeMoonraker(loaded="A")
+            fake.send("M109 S240")
             traces = lambda flow: .045 * flow + .05  # crosses 1.0 at 21.1
             flows = iter((15, 25, 21, 22, 20))
-            sweep.read.side_effect = lambda *_, **_opts: capture((next(flows),), traces)
-            result = MaxFlowRun(sweep, 1.75, Mock(), EXTRUDER, nozzle_mm=.6).run(24)
-            move.assert_called_with(sweep)
-            self.assertEqual(sum(call.args[0] == "BOX_NOZZLE_CLEAN" for call in sweep.send.call_args_list), 4)
-            self.assertEqual(result["recommended_mm3_s"], 22)
-            self.assertEqual(result["tested_through_mm3_s"], 25)
+            fake.capture = lambda name, state: capture((next(flows),), traces)
+            report = {"strokes": 0}
+            result = MaxFlowRun(Printer(fake, "A", "PETG", 240, Path(folder)), 1.75, Mock(), EXTRUDER,
+                                nozzle_mm=.6).run(24, report, "t")
+            self.assertIs(result, report)
+            self.assertEqual(fake.sent.count("BOX_NOZZLE_CLEAN"), 4)
+            self.assertEqual((result["recommended_mm3_s"], result["tested_through_mm3_s"], result["strokes"]), (22, 25, 5))
             self.assertEqual(result["steps"][2]["settled_motor_samples"], 31)
-            commands = [call.args[0] for call in sweep.send.call_args_list if call.args[0].startswith(COMMAND)]
+            commands = fake.lines(COMMAND)
             self.assertEqual([int(re.search(r"FLOW=(\d+)", command)[1]) for command in commands], [15, 25, 21, 22, 20])
-            self.assertTrue(all(command.startswith(COMMAND + " NAME=") for command in commands))
-            saved = json.loads((sweep.folder / result["capture"]).read_text())
-            self.assertEqual((saved["slot"], saved["nozzle_mm"]), ("1A", .6))
-            self.assertTrue(all((sweep.folder / row["capture"]).is_file() for row in result["steps"]))
+            self.assertTrue(all(command.startswith(COMMAND + " NAME=a_mf_t_") for command in commands))
+            self.assertTrue(all((Path(folder) / row["capture"]).is_file() for row in result["steps"]))
+            self.assertEqual(fake.removed, [row["capture"] for row in result["steps"]])
 
     def test_bad_motor_samples_stop_the_search(self):
-        with tempfile.TemporaryDirectory() as folder, patch("run_max_flow.check_chute"):
-            sweep = Mock(folder=Path(folder), slot="A", material="PETG", temperature=240)
-            sweep.read.return_value = {**capture((15,), lambda _flow: .7), "motor_current": []}
-            result = MaxFlowRun(sweep, 1.75, Mock(), EXTRUDER).run(24)
-            self.assertEqual(result["reason"], "unusable_current")
-            self.assertEqual(result["unusable_flow_mm3_s"], 15)
+        with tempfile.TemporaryDirectory() as folder:
+            fake = FakeMoonraker(loaded="A")
+            fake.capture = lambda name, state: {**capture((15,), lambda _flow: .7), "motor_current": []}
+            result = MaxFlowRun(Printer(fake, "A", "PETG", 240, Path(folder)), 1.75, Mock(), EXTRUDER).run(24)
+            self.assertEqual((result["reason"], result["unusable_flow_mm3_s"]), ("unusable_current", 15))
             self.assertIsNone(result["recommended_mm3_s"])
-            sweep.read.assert_called_once()
-
-    def test_helper_restores_pa_and_checks_stock_reader_without_publishing(self):
-        state = {"extruder": {"target": 0, "nozzle_diameter": .4, "pressure_advance": .038, "smooth_time": .038},
-                 "heater_bed": {"target": 0}, "k2_stock_pa_capture": ADAPTER,
-                 "toolhead": {"homed_axes": "xyz"}}
-        host = f"http://{PAYLOAD['printer']}:7125"
-        settings = {"result": {"status": {"configfile": {"settings": {"extruder": EXTRUDER}}}}}
-        with patch("orca_auto_pa.Sweep") as factory, patch("orca_auto_pa.prepare_slot") as prepare, \
-                patch("orca_auto_pa.MaxFlowRun") as max_flow:
-            sweep = factory.return_value
-            sweep.status.side_effect = [state, state, state, dict(state, k2_stock_pa_capture={**ADAPTER, "samples": 22})]
-            sweep.temperature = 280
-            sweep.read.side_effect = [settings]
-            max_flow.return_value.started_capture = True
-            max_flow.return_value.run.return_value = {"reason": "current_cutoff", "recommended_mm3_s": 32}
-            result = run_calibration(host, Path.cwd(), PAYLOAD, threading.Event(), Mock())
-            self.assertEqual(result["recommended_mm3_s"], 32)
-            max_flow.return_value.run.assert_called_once_with(31)
-            self.assertEqual(sweep.send.call_args_list[-2].args[:3],
-                             ("M104 S0", "M400", "SET_PRESSURE_ADVANCE ADVANCE=0.038 SMOOTH_TIME=0.038"))
-            self.assertTrue(sweep.send.call_args.args[0].startswith("STOCK_PA_CAPTURE WINDOWS=4"))
-            self.assertEqual(sweep.read.call_count, 1)
-            prepare.assert_called_once_with(sweep, state, recover_unassigned=True)
-
-    @staticmethod
-    def combined_payload():
-        return {**PAYLOAD, "slot": "1C", "kind": "flow_then_pa", "nozzle_mm": .6, "temperature_c": 250,
-                "pa_seed": .045, "layer_height_mm": .2, "first_layer_height_mm": .25,
-                "bed_temperature_c": 90, "chamber_temperature_c": 0,
-                "loops": {"outer_wall": {"flow": 15.0, "speed": 100, "acceleration": 5000},
-                          "inner_wall": {"flow": 25.0, "speed": 150, "acceleration": 5000}}}
-
-    def test_combined_run_caps_adaptive_loops_at_the_measured_max_flow(self):
-        payload = self.combined_payload()
-        check_request(payload, PAYLOAD["printer"])
-        for measured, outer, inner in ((18, 15, 18), (20, 15, 20), (48, 15, 25)):
-            max_flow = {"recommended_mm3_s": measured}
-            adaptive = {"candidate": None, "points": [], "complete_grid": True}
-            with patch("orca_auto_pa.run_calibration", side_effect=[max_flow, adaptive]) as run:
-                result = run_job(PAYLOAD["printer"], Path.cwd(), payload, threading.Event(), Mock())
-            self.assertEqual([call.args[2]["kind"] for call in run.call_args_list], ["max_flow", "adaptive_pa"])
-            self.assertTrue(all(call.args[2]["slot"] == "1C" for call in run.call_args_list))
-            self.assertTrue(all(call.args[2]["temperature_c"] == 250 for call in run.call_args_list))
-            second = run.call_args.args[2]
-            self.assertEqual(second["max_flow_mm3_s"], measured)
-            loops = second["loops"]
-            self.assertEqual((loops["outer_wall"]["flow"], loops["inner_wall"]["flow"]), (outer, inner))
-            for wall in ("outer_wall", "inner_wall"):
-                speed = payload["loops"][wall]["speed"] * loops[wall]["flow"] / payload["loops"][wall]["flow"]
-                self.assertAlmostEqual(loops[wall]["speed"], speed)
-            self.assertEqual(check_request(second, PAYLOAD["printer"]), ("C", "ABS"))
-            self.assertEqual(result["max_flow"], max_flow)
-            self.assertEqual(result["adaptive_pa"], adaptive)
-            self.assertEqual(result["pa_state"], "complete")
-
-    def test_every_calibration_requires_the_matching_adapter_version(self):
-        state = {"extruder": {"target": 0, "nozzle_diameter": .4}, "heater_bed": {"target": 0}}
-        payloads = (PAYLOAD, {**PAYLOAD, "kind": "pressure_advance", "reader": "continuous"})
-        for adapter, installed in (({}, 0), ({"samples": 9}, 0), ({"adapter_version": 2}, 2)):
-            for payload in payloads:
-                with self.subTest(adapter=adapter, kind=payload["kind"]), patch("orca_auto_pa.Sweep") as factory:
-                    sweep = factory.return_value
-                    sweep.status.return_value = {**state, "k2_stock_pa_capture": adapter}
-                    with self.assertRaisesRegex(RuntimeError, f"adapter is version {installed}, but"):
-                        run_calibration(f"http://{PAYLOAD['printer']}:7125", Path.cwd(), payload,
-                                        threading.Event(), Mock())
-                    sweep.send.assert_not_called()
-                    sweep.read.assert_not_called()
-
-    def test_standalone_pa_accepts_preset_peak_within_adapter_range(self):
-        payload = {**PAYLOAD, "slot": "1C", "kind": "pressure_advance", "reader": "continuous",
-                   "max_flow_mm3_s": 32, "lower_flow_mm3_s": 15.08}
-        self.assertEqual(check_request(payload, PAYLOAD["printer"]), ("C", "ABS"))
-        self.assertEqual(check_request({**payload, "lower_flow_mm3_s": 32}, PAYLOAD["printer"]), ("C", "ABS"))
-        with self.assertRaisesRegex(ValueError, "40 mm"):
-            check_request({**payload, "max_flow_mm3_s": 41}, PAYLOAD["printer"])
-        with self.assertRaisesRegex(ValueError, "30 mm"):
-            check_request({**payload, "material": "PETG", "temperature_c": 230}, PAYLOAD["printer"])
-
-    def test_combined_run_skips_pa_without_cutoff_and_keeps_result_on_pa_error(self):
-        payload = self.combined_payload()
-        with patch("orca_auto_pa.run_calibration", return_value={"recommended_mm3_s": None}) as run:
-            result = run_job(PAYLOAD["printer"], Path.cwd(), payload, threading.Event(), Mock())
-        run.assert_called_once()
-        self.assertEqual(result["pa_state"], "skipped")
-        max_flow = {"recommended_mm3_s": 23}
-        with patch("orca_auto_pa.run_calibration", side_effect=[max_flow, RuntimeError("PA fault")]) as run:
-            result = run_job(PAYLOAD["printer"], Path.cwd(), payload, threading.Event(), Mock())
-        self.assertEqual(run.call_args.args[2]["kind"], "adaptive_pa")
-        self.assertEqual(result["pa_state"], "failed")
-        self.assertEqual(result["max_flow"], max_flow)
-        # A cap at or below the outer wall leaves both walls at one flow, which Orca's model ignores.
-        with patch("orca_auto_pa.run_calibration", return_value={"recommended_mm3_s": 12}) as run:
-            result = run_job(PAYLOAD["printer"], Path.cwd(), payload, threading.Event(), Mock())
-        run.assert_called_once()
-        self.assertEqual(result["pa_state"], "skipped")
-        self.assertIn("single flow", result["pa_message"])
-
-    def test_pa_above_standard_range_checks_motion_limits_before_preparation(self):
-        payload = {**PAYLOAD, "kind": "pressure_advance", "reader": "continuous",
-                   "max_flow_mm3_s": 33, "lower_flow_mm3_s": 15}
-        host = f"http://{payload['printer']}:7125"
-        state = {"extruder": {"target": 0, "nozzle_diameter": .4}, "heater_bed": {"target": 0},
-                 "k2_stock_pa_capture": ADAPTER}
-        with patch("orca_auto_pa.Sweep") as factory, patch("orca_auto_pa.motion_limits"):
-            sweep = factory.return_value
-            sweep.status.return_value = state
-            extruder = {**EXTRUDER, "max_extrude_cross_section": 100, "max_extrude_only_velocity": 10}
-            settings = {"result": {"status": {"configfile": {"settings": {"extruder": extruder}}}}}
-            sweep.read.side_effect = [settings]
-            with self.assertRaisesRegex(RuntimeError, "extrusion-only limits"):
-                run_calibration(host, Path.cwd(), payload, threading.Event(), Mock())
-            sweep.send.assert_not_called()
-
+            self.assertEqual(len(fake.lines(COMMAND)), 1)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-"""CFS materials the calibrations accept, and the test settings for each material family.
+"""CFS materials the calibrations accept, and how a material maps to its family.
 
 The CFS reports a slot's material as "0" plus the material's id in Creality's material database
 (/mnt/UDISK/creality/userdata/box/material_database.json on the K2, database version 1796045501).
@@ -21,17 +21,6 @@ CFS_MATERIALS = {
     "014001": "PLA", "015001": "PLA", "016001": "TPU", "019001": "ASA", "029001": "PLA",
 }
 MATERIAL_TYPES = frozenset(CFS_MATERIALS.values())
-
-# Auto PA's first PA candidates are this centre ± 0.0100 in 0.0050 steps (ten-thousandths of a second).
-# PETG and ABS are measured on this K2. The others are starting estimates until they have their own runs.
-PA_CENTERS = {"PETG": 650, "ABS": 500, "PLA": 400}
-DEFAULT_PA_CENTER = 500
-# The legacy pressure sweep starts at this PA, in thousandths of a second.
-SWEEP_CENTERS = {"PETG": 50, "ABS": 57, "PLA": 40}
-DEFAULT_SWEEP_CENTER = 50
-# Nozzle temperature for the command-line sweeps. Orca's requests always send the preset's temperature.
-TEMPERATURES = {"PETG": 240, "ABS": 280, "PLA": 220}
-DEFAULT_TEMPERATURE = 240
 
 
 def codes_for(material):
