@@ -1,4 +1,4 @@
-"""Run a supervised PA selection preview for PETG in slot 1B or ABS in slot 1D."""
+"""Run a supervised PA selection preview. From the command line: PETG in slots 1A–1C or ABS in slot 1D."""
 
 import argparse
 import json
@@ -8,16 +8,23 @@ import time
 from pathlib import Path
 
 from analyze_sweep import score_edges
+from materials import DEFAULT_PA_CENTER, PA_CENTERS, lookup
 from run_short_pa_sweep import CALIBRATION_LIMITS, CALIBRATION_SMOOTH, CLOSE_SCORE, Sweep, limit_command, motion_limits
 
 
-COARSE = {"PETG": (550, 600, 650, 700, 750), "ABS": (400, 450, 500, 550, 600)}
-CLI_MATERIAL = {"A": "PETG", "B": "PETG", "C": "PETG", "D": "ABS"}  # Ten-thousandths of a second.
+COARSE_STEP = 50  # Ten-thousandths of a second.
+CLI_MATERIAL = {"A": "PETG", "B": "PETG", "C": "PETG", "D": "ABS"}
 FINE_STEP = 25
 FINAL_STEP = 5
 LOWER_SCORE_TIE = .005
 BANDS = ("LOWER", "PEAK")
 EDGES = ("rise", "fall")
+
+
+def coarse_settings(material):
+    """Five first PA candidates, in ten-thousandths of a second, around the material family's centre."""
+    center = lookup(PA_CENTERS, material, DEFAULT_PA_CENTER)
+    return tuple(center + COARSE_STEP * offset for offset in range(-2, 3))
 
 
 def rank(captures, lower_limits=None, peak_tie=None, *, bands=BANDS):
@@ -76,7 +83,7 @@ def measure(sweep, flows, stamp, report, confirmation=None, update=print, diamet
     sweep.check_position(sweep.status())
     sweep.send(limit_command(CALIBRATION_LIMITS), "G90", "M83", "M220 S100", "M221 S100",
                *([] if prime_mm else ["G1 E3 F120", "M400"]))
-    stages = ((COARSE[sweep.material], 50), (None, FINE_STEP), (None, FINAL_STEP)) if confirmation is None else (
+    stages = ((coarse_settings(sweep.material), COARSE_STEP), (None, FINE_STEP), (None, FINAL_STEP)) if confirmation is None else (
         (confirmation, FINE_STEP),)
     # MEASURED_FLOW is the existing firmware flag for the extended, checked stroke.
     flow_option = " MEASURED_FLOW=1" if extended_stroke else ""

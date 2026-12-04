@@ -99,7 +99,7 @@ class MaxFlowTest(unittest.TestCase):
         self.assertEqual(result["below_cutoff_median_abs_iq"], .99995)
 
     def test_run_uses_and_updates_the_saved_model(self):
-        with tempfile.TemporaryDirectory() as folder, patch("run_max_flow.move_to_flow_position"):
+        with tempfile.TemporaryDirectory() as folder, patch("run_max_flow.check_chute"):
             sweep = Mock(folder=Path(folder), slot="C", material="ABS", temperature=250)
             first = MaxFlowRun(sweep, 1.75, Mock(), EXTRUDER, nozzle_mm=.6)
             line = lambda flow: .035 * flow - .0675  # crosses 1.0 at 30.5
@@ -117,17 +117,18 @@ class MaxFlowTest(unittest.TestCase):
             self.assertEqual(again["recommended_mm3_s"], 31)
 
     def test_run_sends_one_bounded_probe_at_a_time_and_saves_captures(self):
-        with tempfile.TemporaryDirectory() as folder, patch("run_max_flow.move_to_flow_position") as move:
+        with tempfile.TemporaryDirectory() as folder, patch("run_max_flow.check_chute") as move:
             sweep = Mock(folder=Path(folder), slot="A", material="PETG", temperature=240)
             traces = lambda flow: .045 * flow + .05  # crosses 1.0 at 21.1
             flows = iter((15, 25, 21, 22, 20))
             sweep.read.side_effect = lambda *_, **_opts: capture((next(flows),), traces)
             result = MaxFlowRun(sweep, 1.75, Mock(), EXTRUDER, nozzle_mm=.6).run(24)
-            move.assert_called_once_with(sweep)
+            move.assert_called_with(sweep)
+            self.assertEqual(sum(call.args[0] == "BOX_NOZZLE_CLEAN" for call in sweep.send.call_args_list), 4)
             self.assertEqual(result["recommended_mm3_s"], 22)
             self.assertEqual(result["tested_through_mm3_s"], 25)
             self.assertEqual(result["steps"][2]["settled_motor_samples"], 31)
-            commands = [call.args[0] for call in sweep.send.call_args_list[1:]]
+            commands = [call.args[0] for call in sweep.send.call_args_list if call.args[0].startswith(COMMAND)]
             self.assertEqual([int(re.search(r"FLOW=(\d+)", command)[1]) for command in commands], [15, 25, 21, 22, 20])
             self.assertTrue(all(command.startswith(COMMAND + " NAME=") for command in commands))
             saved = json.loads((sweep.folder / result["capture"]).read_text())
@@ -135,7 +136,7 @@ class MaxFlowTest(unittest.TestCase):
             self.assertTrue(all((sweep.folder / row["capture"]).is_file() for row in result["steps"]))
 
     def test_bad_motor_samples_stop_the_search(self):
-        with tempfile.TemporaryDirectory() as folder, patch("run_max_flow.move_to_flow_position"):
+        with tempfile.TemporaryDirectory() as folder, patch("run_max_flow.check_chute"):
             sweep = Mock(folder=Path(folder), slot="A", material="PETG", temperature=240)
             sweep.read.return_value = {**capture((15,), lambda _flow: .7), "motor_current": []}
             result = MaxFlowRun(sweep, 1.75, Mock(), EXTRUDER).run(24)
@@ -172,13 +173,13 @@ class MaxFlowTest(unittest.TestCase):
         return {**PAYLOAD, "slot": "1C", "kind": "flow_then_pa", "nozzle_mm": .6, "temperature_c": 250,
                 "pa_seed": .045, "layer_height_mm": .2, "first_layer_height_mm": .25,
                 "bed_temperature_c": 90, "chamber_temperature_c": 0,
-                "walls": {"outer": {"flow": 25.0, "speed": 200, "acceleration": 2500},
-                          "inner": {"flow": 40.0, "speed": 300, "acceleration": 6000}}}
+                "loops": {"outer_wall": {"flow": 15.0, "speed": 100, "acceleration": 5000},
+                          "inner_wall": {"flow": 25.0, "speed": 150, "acceleration": 5000}}}
 
-    def test_combined_run_caps_adaptive_walls_at_the_measured_max_flow(self):
+    def test_combined_run_caps_adaptive_loops_at_the_measured_max_flow(self):
         payload = self.combined_payload()
         check_request(payload, PAYLOAD["printer"])
-        for measured, outer, inner in ((18, 18, 18), (30, 25, 30), (48, 25, 40)):
+        for measured, outer, inner in ((18, 15, 18), (20, 15, 20), (48, 15, 25)):
             max_flow = {"recommended_mm3_s": measured}
             adaptive = {"candidate": None, "points": [], "complete_grid": True}
             with patch("orca_auto_pa.run_calibration", side_effect=[max_flow, adaptive]) as run:
@@ -188,10 +189,11 @@ class MaxFlowTest(unittest.TestCase):
             self.assertTrue(all(call.args[2]["temperature_c"] == 250 for call in run.call_args_list))
             second = run.call_args.args[2]
             self.assertEqual(second["max_flow_mm3_s"], measured)
-            self.assertEqual((second["walls"]["outer"]["flow"], second["walls"]["inner"]["flow"]), (outer, inner))
-            for wall in ("outer", "inner"):
-                speed = payload["walls"][wall]["speed"] * second["walls"][wall]["flow"] / payload["walls"][wall]["flow"]
-                self.assertAlmostEqual(second["walls"][wall]["speed"], speed)
+            loops = second["loops"]
+            self.assertEqual((loops["outer_wall"]["flow"], loops["inner_wall"]["flow"]), (outer, inner))
+            for wall in ("outer_wall", "inner_wall"):
+                speed = payload["loops"][wall]["speed"] * loops[wall]["flow"] / payload["loops"][wall]["flow"]
+                self.assertAlmostEqual(loops[wall]["speed"], speed)
             self.assertEqual(check_request(second, PAYLOAD["printer"]), ("C", "ABS"))
             self.assertEqual(result["max_flow"], max_flow)
             self.assertEqual(result["adaptive_pa"], adaptive)
@@ -231,6 +233,12 @@ class MaxFlowTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[2]["kind"], "adaptive_pa")
         self.assertEqual(result["pa_state"], "failed")
         self.assertEqual(result["max_flow"], max_flow)
+        # A cap at or below the outer wall leaves both walls at one flow, which Orca's model ignores.
+        with patch("orca_auto_pa.run_calibration", return_value={"recommended_mm3_s": 12}) as run:
+            result = run_job(PAYLOAD["printer"], Path.cwd(), payload, threading.Event(), Mock())
+        run.assert_called_once()
+        self.assertEqual(result["pa_state"], "skipped")
+        self.assertIn("single flow", result["pa_message"])
 
     def test_pa_above_standard_range_checks_adapter_and_motion_limits_before_preparation(self):
         payload = {**PAYLOAD, "kind": "pressure_advance", "reader": "continuous",

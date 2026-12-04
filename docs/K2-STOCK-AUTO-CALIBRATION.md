@@ -5,10 +5,23 @@
 ## Run a calibration in Orca
 
 1. Start the [Windows launcher](../K2-Orca-CFS/Start-K2-AutoPA-Orca.cmd) with the printer address and official Orca executable as described in the [setup instructions](../README.md#set-up-the-orca-companion). It starts the PC companion on `127.0.0.1:8766`. Activate **K2 Calibration** in Orca’s Plugins window on first use.
-2. Press **Space** and open **Auto Calibrations**. The list shows saved user filament presets that Orca marks compatible with the active printer and nozzle. After changing the nozzle in Orca, use **Refresh presets and slots** and choose a preset and its matching CFS slot. Clear the plate and purge chute and supervise the calibration.
+2. Press **Space** and open **Auto Calibrations**. The list shows saved user filament presets that Orca marks compatible with the active printer and nozzle. After changing the nozzle in Orca, use **Refresh presets and slots** and choose a preset and its matching CFS slot. Keep the purge chute clear and supervise the calibration. Adaptive PA also needs a clear plate.
 3. Review the result and choose **Apply to filament preset**. If Orca requests it, assign that preset to the plate first. Save it in Orca to retain the result and re-slice to use it.
 
-Auto Calibrations reads the active Orca printer preset and requires the K2 to report the same nozzle diameter. It accepts **0.4 mm** and **0.6 mm** with CFS unit 1. Reports record the diameter used. Auto PA accepts **PETG at 230 or 240 °C** and **ABS at 280 °C**. Auto Max Flow and the combined run use **PETG at 240 °C** or **ABS at 280 °C**. The companion uses the stock CFS load, wipe, and purge routines. After a reboot, if stock all-axis homing reports `key22`, home X/Y and then Z on the touchscreen.
+Auto Calibrations reads the active Orca printer preset and requires the K2 to report the same nozzle diameter. It accepts **0.4 mm** and **0.6 mm** with CFS unit 1. Reports record the diameter used. The companion uses the stock CFS load, wipe, and purge routines. After a reboot or Klipper restart, the first stock homing often reports `key22`: the sensorless Y homing finds the stop at full speed, then misses the slower second touch. The companion retries `G28` once in that case. If homing still fails, home from the touchscreen.
+
+### Materials
+
+All three calibrations accept any material in the K2’s CFS material list: PLA, PLA-CF, PLA-GF, PETG, PETG-CF, PETG-GF, PET, PET-CF, ABS, ABS-CF, ABS-GF, ABS-FR, ASA, PA, PA-CF, PC-CF, PP, PVA, BVOH and TPU (Creality does not support TPU in the CFS, so it is only listed). The CFS reports each spool as a material code (`0` plus the id in Creality’s `material_database.json`). The companion maps the code to its type, and the slot list shows only slots whose type equals the filament preset’s **Filament type**. If no slot matches, the dialog shows the type each slot reports. The nozzle temperature always comes from the filament preset and must lie inside its range.
+
+Only **PETG** and **ABS** have settings measured on this K2. Blends (for example PETG-GF or ABS-FR) use the settings of their base material. The rest start from estimates until they have their own runs:
+
+| Setting | PETG | ABS | PLA | Others |
+|---|---|---|---|---|
+| Auto PA first candidates | 0.055–0.075 | 0.040–0.060 | 0.030–0.050 (estimate) | 0.040–0.060 (estimate) |
+| Auto Max Flow highest probe, 0.4 / 0.6 mm | 29 / 29 mm³/s (+1 in slot C) | 40 / 48 mm³/s | 40 / 48 mm³/s | 40 / 48 mm³/s |
+
+The Max Flow search still stops at the material’s own current cutoff, so the higher ceiling only allows more probes above it. Auto PA refines in 0.0025 and 0.0005 steps around the best first candidate. If a new material’s best PA sits at the edge of its first candidates, set a measured centre in [materials.py](../K2-Stock-KAMP-F021/stock-pa-adapter/materials.py). Adaptive PA already takes its fan, bed and chamber settings from the presets and searches 0.0100–0.1500, so it needs nothing per material. The first PLA Adaptive PA run (SUNLU PLA, 1D, 0.4 mm nozzle, 220 °C) found 0.045 for both walls at 20–22 mm³/s and 5,000 mm/s², 0.047–0.055 for solid infill and gap fill at 25 mm³/s and 12,000 mm/s², 0.0575 for sparse infill at 22 mm³/s and 12,000 mm/s², and 0.072 for the slowed outer wall at 10 mm³/s. The wall values sit inside the PLA Auto PA candidates, so the estimate stays.
 
 If the companion is stopped, launch again with the same arguments and `-CompanionOnly`, then use **Refresh presets and slots** in Orca. The launcher stores new reports under `%LOCALAPPDATA%\K2AutoPA\reports`. [Plugin](../K2-Orca-CFS/k2_calibration_plugin.py) · [Companion](../K2-Stock-KAMP-F021/stock-pa-adapter/orca_auto_pa.py)
 
@@ -16,10 +29,9 @@ If the companion is stopped, launch again with the same arguments and `-Companio
 
 - **Standalone Auto PA** calculates one target from the active process preset’s outer-wall speed, outer-wall width, and layer height at a **1.00** flow ratio. The selected filament’s Max volumetric speed caps the target and supplies it when Orca sets outer-wall speed automatically. For example, a 0.42 mm outer wall at 200 mm/s with a 0.20 mm layer yields **15.08 mm³/s** before the filament cap.
 - Standalone scoring uses the worse of the median speedup and slowdown pressure errors across two usable repeats. The lower PA wins when this score is within **0.005** of the best score or within the measured repeat variation, whichever is larger.
-- **Max Flow then PA** uses the measured Max Flow cutoff as the high target and caps the lower wall flow at that cutoff. Its two-flow selection checks both lower-flow directional limits before comparing high-flow scores. Without a verified cutoff, the PA step is skipped. A failed PA step leaves the measured Max Flow result available.
-- Both modes sweep in **0.0050** steps, then check the leader’s neighbors at **±0.0025** and **±0.0005**.
+- Auto PA sweeps in **0.0050** steps, then check the leader’s neighbors at **±0.0025** and **±0.0005**.
 
-The continuous pressure reader timestamps samples on the MCU motion clock. The companion restores the previous PA and motion settings, shuts off the hotend, parks clear of the purge chute, and checks the stock pressure reader. [Scoring code](../K2-Stock-KAMP-F021/stock-pa-adapter/run_direct_pa_refinement.py) · [Printer-side reader](../K2-Stock-KAMP-F021/stock-pa-adapter/k2_stock_pa_direct.py)
+The continuous pressure reader timestamps samples on the MCU motion clock. When any calibration ends, the companion retracts while the nozzle is still hot (Adaptive PA has already retracted over its tower), restores the previous PA and motion settings, shuts off the hotend, parks clear of the purge chute, and checks the stock pressure reader. [Scoring code](../K2-Stock-KAMP-F021/stock-pa-adapter/run_direct_pa_refinement.py) · [Printer-side reader](../K2-Stock-KAMP-F021/stock-pa-adapter/k2_stock_pa_direct.py)
 
 ### Earlier two-flow PA reference runs
 
@@ -37,15 +49,60 @@ The 0.6 mm run used all three refinement stages, down to **0.0005**. Its two ban
 
 ## Printed Adaptive PA
 
-Choose **Adaptive PA** in **Auto Calibrations**. The pilot crosses the active inner- and outer-wall flows with both wall accelerations. It calculates flow with the same 1.00 flow ratio as Auto PA and caps wall speed and flow with the chosen filament’s maximum volumetric speed. If the flows coincide, it also measures half the outer-wall flow. If the accelerations coincide, it also measures half the active setting, with a floor of 500 mm/s². The resulting four points are a wall-focused starting grid. Orca’s guide recommends broader sampling across flow and acceleration for a general-purpose model. [Orca Adaptive PA guide](https://github.com/OrcaSlicer/OrcaSlicer/wiki/adaptive_pressure_advance_calib)
+Choose **Auto Adaptive PA** in **Auto Calibrations**. Every tower layer prints one loop per print feature, each at the speed, flow, acceleration and corner speed your process preset uses for that feature. Flows are capped at the filament's maximum volumetric speed, and accelerations at the printer's limit and 12,000 mm/s².
 
-The test prints the footprint of Orca’s **PA Tower**, including its rear seam, diagonal sides, and sharp tip. It scales the original 70 mm footprint when longer straights are needed. The first layer prints one priming skirt 2 mm outside a 20 mm attached brim, followed by the two tower walls. This layer runs at 20 mm/s, 500 mm/s², and zero PA, with the part and auxiliary fans off as in Orca's tower; it takes about 10 minutes on the 70 mm footprint. Three unscored base layers follow at 30, 45 and 60 mm/s with 1,000, 1,500 and 2,000 mm/s² (never above the wall settings), so the tower bonds to the bed before the test speeds start. The scored layers use the active profile’s wall geometry and layer height. [Orca PA Tower source](https://github.com/OrcaSlicer/OrcaSlicer/blob/main/src/slic3r/GUI/Plater.cpp#L16205-L16232)
+| Loop, from the outside in | Settings it uses |
+| --- | --- |
+| Outer wall (outer face) | Outer-wall speed, width, acceleration and jerk |
+| Inner wall | Inner-wall speed, width, acceleration and jerk |
+| Internal solid infill | Internal solid infill speed, width and acceleration, infill jerk |
+| Sparse infill | Sparse infill speed, width and acceleration, infill jerk |
+| Gap fill | Gap fill speed at the normal line width, default acceleration and jerk; only when its acceleration would otherwise have a single flow |
+| Slowed outer wall (inner face) | Small-perimeter speed, at the outer wall's width, acceleration and jerk |
 
-Adaptive PA starts the same way as a print of the selected filament. It defines the tower, brim and skirt as the only KAMP object, then runs the printer’s `START_PRINT` with the line Orca’s K2 start G-code would send: `START_PRINT EXTRUDER_TEMP=<test temperature> BED_TEMP=<first-layer bed> MATERIAL=<type>`, plus `CHAMBER_TEMP` and `CHAMBER_MIN` when the filament enables chamber control. Heating, the per-material bed soak, the chamber wait, homing, the adaptive mesh and the nozzle wipes therefore follow the printer macro, so a change there applies to prints and calibration alike. The test then checks that the mesh covers the skirt. Cancel takes effect when `START_PRINT` finishes. Closing the Auto Calibrations window leaves any calibration running; reopen it from Orca to follow, cancel or apply the result. The run report records the `START_PRINT` line, first-layer settings, mesh bounds, and probe counts. Cleanup skips `END_PRINT`, which would unload the CFS filament, but returns the fans, Z stepper mode, square-corner velocity and chamber target that `START_PRINT` changed.
+Orca's Adaptive PA model fits PA against flow separately for each acceleration and ignores an acceleration that has only one flow. Outside the measured range it holds the nearest measured value rather than extrapolating. The plugin therefore leaves out a feature pair whose acceleration would have a single flow, and tells you before the run. When the filament's maximum volumetric speed caps sparse and solid infill to the same flow, only sparse infill is kept, and gap fill supplies the second flow at the default acceleration. Gap fill is added only in that case: when its acceleration already has two flows, it would repeat a measured condition (the first PLA run measured gap fill and solid infill at the same 25 mm³/s and 12,000 mm/s²), so it is left out. The slowed outer wall is left out when the small-perimeter speed is not below the outer-wall speed.
 
-Each candidate gets its own layer. The report records Z, PA, steady and peak flow, corner flow, and separate pressure errors entering and leaving the corners. The flow comes from Klipper’s recorded nominal extruder motion and the set filament diameter. Compare it with the printed walls to evaluate actual extrusion. The sweep uses **0.0050**, **0.0025**, then **0.0005** steps. A winning PA needs two usable traces and measured candidates on either side.
+The tower also follows the rest of the print profile:
 
-With four usable points, **Apply to filament preset** uses the recorded steady flows in Orca’s Adaptive PA measurements. The fixed PA remains the fallback. Save the preset in Orca and re-slice to use it. Partial runs still report the available flow readings. Standalone Auto PA also runs on a preset with an Adaptive PA model and updates only that fixed fallback.
+- **Retraction:** the printer's retraction length, speed, deretraction speed and extra restart length, unless the filament overrides them.
+- **Travel:** z-hop height (as a plain lift), wipe distance and the share retracted before the wipe, plus travel speed and acceleration.
+- **Motion:** the accel-to-decel factor.
+- **Flow:** the filament and process flow ratios.
+- **Wall order:** taken from the process.
+- **Temperatures:** the bed switches to the other-layers temperature after the first layer.
+- **Fans:** the part fan follows the filament's cooling settings for the tower's layer time, and the auxiliary fan uses the filament's value.
+- **Not applied:** layer-cooling slowdown, which would print these short layers below the real feature speeds.
+
+**Max Flow, then Auto Adaptive PA** first runs Auto Max Flow in the purge chute, then prints the tower with every loop flow capped at the measured cutoff. Without a verified cutoff, or when capping leaves both walls at one flow, the tower step is skipped and the Max Flow result stays available.
+
+The tower uses the footprint of Orca’s **PA Tower**, including its rear seam, diagonal sides, and sharp tip, scaled up when longer straights are needed.
+
+- **First layer:** one priming skirt 2 mm outside a 10 mm attached brim, then every tower loop, at 20 mm/s, 500 mm/s² and zero PA, with the fans off. It takes about 6 minutes on the 70 mm footprint.
+- **Base layers:** three unscored layers follow at 30, 45 and 60 mm/s with 1,000, 1,500 and 2,000 mm/s², never above the loop settings.
+- **Prime wall:** a U-shaped wall, two lines thick, 6 mm wide and 15 mm deep, hangs from the rear of the tower 5 mm right of the seam. Its open end joins the innermost loop printed in that layer, so the tower walls hold it up instead of it standing alone. The nozzle parks over its far corner, so ooze lands there.
+- **Each scored layer:**
+  1. It prints one prime-wall layer.
+  2. One printer command starts the pressure capture with the nozzle still over the prime wall, which gives the pressure baseline.
+  3. The command retracts, lifts, travels, unretracts and prints the layer's loops back to back in slicer order. Each loop switches to its own acceleration and corner speed.
+  4. It then wipes, retracts and returns to the prime wall.
+  5. The capture file saves, and the next candidate is chosen, with the nozzle over the prime wall.
+- **End of run:** the nozzle lifts 20 mm and parks at X130 Y250, behind the tower. [Orca PA Tower source](https://github.com/OrcaSlicer/OrcaSlicer/blob/main/src/slic3r/GUI/Plater.cpp#L16205-L16232)
+
+Adaptive PA starts the same way as a print of the selected filament. It defines the tower, brim and skirt as the only KAMP object, then runs the printer’s `START_PRINT` with the line Orca’s K2 start G-code would send: `START_PRINT EXTRUDER_TEMP=<test temperature> BED_TEMP=<first-layer bed> MATERIAL=<type>`, plus `CHAMBER_TEMP` and `CHAMBER_MIN` when the filament enables chamber control. Heating, the per-material bed soak, the chamber wait, homing, the adaptive mesh and the nozzle wipes therefore follow the printer macro, so a change there applies to prints and calibration alike. The test then checks that the mesh covers the skirt. Cancel takes effect when `START_PRINT` finishes. Closing the Auto Calibrations window leaves any calibration running; reopen it from Orca to follow, cancel or apply the result. The run report records the `START_PRINT` line, the print settings used, first-layer settings, mesh bounds, and probe counts. Cleanup skips `END_PRINT`, which would unload the CFS filament, but returns the fans, Z stepper mode, square-corner velocity and chamber target that `START_PRINT` changed.
+
+Each scored layer prints one candidate PA. Each loop of the layer is scored over its own part of the capture: steady and peak flow, corner flow, and separate pressure errors entering and leaving the corners.
+
+Every loop runs its own search:
+
+- **Start:** the filament's PA ±0.005 and ±0.010.
+- **Widening:** while its best PA sits at the edge of what was tested, the search widens outward in 0.005 steps.
+- **Refining:** it then refines at **0.0025** and **0.0005**.
+- **Winning PA:** it needs two usable traces and measured candidates on either side.
+- **Limits:** the search never leaves **0.010–0.150**. When the best score ties or beats the rest at a limit, the loop uses that limit and is marked as capped, and the result window shows a notice.
+- **Progress:** while it runs, the status line lists every loop with its current best PA and whether it is still searching or done.
+- **Finished loops:** a loop that has finished is no longer printed, and its place is freed. On each scored layer the loops being measured move out to the outermost free places, in tower order, so the outer face is always a measured loop. When fewer than two loops are measured, the outer wall (or the inner wall) prints unscored as a support loop inside them, so every layer has at least two loops. Each capture records the inset it printed at.
+
+When the outer and inner walls both have a PA, **Apply to filament preset** writes one Adaptive PA model row per measured loop, using each feature's flow as Orca computes it, before the flow ratio. The fixed PA remains the fallback. Save the preset in Orca and re-slice to use it. Standalone Auto PA also runs on a preset with an Adaptive PA model and updates only that fixed fallback.
 
 ### Adaptive PA reference run
 
@@ -60,9 +117,22 @@ Nov 26, 0.6 mm ABS 1C at 250 °C, bed 100 °C, chamber 55 °C (minimum 50), 0.42
 
 Mesh 71.4–188.6 × 62.0–188.6 mm, 9 × 9 probes. Compare these values with the printed corners before relying on the model.
 
+### TODO: confirm tower PA against a printed part
+
+Tower and chute results disagree on the outer wall. ABS 1C at 250 °C: chute 0.037 (twice), tower 0.047–0.052. PETG 1C at 240 °C: chute 0.052, tower 0.077–0.079 once the search could reach higher values. The tower values are the working reference for now. To confirm them, print the same outer walls with the bowl profile at the chute value and at the tower value, and compare corners and seams.
+
+### TODO: try a simpler tower shape
+
+Check whether a simpler shape measures Adaptive PA as well as the current outline based on Orca's PA Tower: for example an L, or a single straight line, with layers stacked on top of each other. A simpler shape could use less plastic and time. Things to check:
+
+- Each straight still has to reach full speed and hold it long enough to score.
+- The corners would change. The current outline has 90° and 135° corners, and the score depends on them.
+- A single line or an L stands less securely than a closed outline.
+- Confirm against a run on the current shape before switching.
+
 ## Auto Max Flow
 
-The companion moves the nozzle over the center of the lowered bed. It starts at **15 mm³/s**, estimates the current crossing, and checks adjacent **1 mm³/s** steps. Each step is **16 seconds** with an eight-second measurement window after settling. It reuses measured steps and stops after at most eight probes. If current stays below cutoff and probes are running out, it reserves the last two for the top adjacent pair.
+The companion extrudes into the purge chute at the stock purge position and runs the stock nozzle wipe between probes. It starts at **15 mm³/s**, estimates the current crossing, and checks adjacent **1 mm³/s** steps. Each step is **16 seconds** with an eight-second measurement window after settling. It reuses measured steps and stops after at most eight probes. If current stays below cutoff and probes are running out, it reserves the last two for the top adjacent pair.
 
 The recommendation is the measured upper step with median absolute servo current **≥1.0**, paired with a measured step **1 mm³/s lower** at **<1.0**. The search can check one additional lower step for a transient dip. It requires valid current and motion readings. The probe ceilings are **40 mm³/s for 0.4 mm ABS**, **48 for 0.6 mm ABS**, **29 for PETG in A/B/D**, and **30 for PETG in C**. The 0.6 mm ABS search uses its measured current rise from 15 to 39 mm³/s for the initial estimate and makes a second estimate near 39 when needed. The higher ceiling awaits a hardware run. The result is a free-air motor-load boundary. A printed tower provides an independent print-quality limit. [Search code](../K2-Stock-KAMP-F021/stock-pa-adapter/run_max_flow.py) · [Orca flow tower](https://github.com/OrcaSlicer/OrcaSlicer_WIKI/blob/main/calibration/volumetric_speed_calib.md)
 

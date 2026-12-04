@@ -332,7 +332,9 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(check_request({**PAYLOAD, "temperature_c": 250}, PRINTER), ("D", "ABS"))
         self.assertEqual(check_request({**PAYLOAD, "slot": "1B", "material": "PETG", "temperature_c": 255}, PRINTER),
                          ("B", "PETG"))
-        for change in ({"printer": "different"}, {"slot": "2D"}, {"material": "PLA"},
+        self.assertEqual(check_request({**PAYLOAD, "slot": "1A", "material": "PLA", "temperature_c": 220}, PRINTER),
+                         ("A", "PLA"))
+        for change in ({"printer": "different"}, {"slot": "2D"}, {"material": "HIPS"},
                        {"temperature_c": 400}, {"temperature_c": 100}, {"temperature_c": "250"}, {"nozzle_mm": 0.2}, {"nozzle_mm": "0.6"}, {"max_flow_mm3_s": 0},
                        {"max_flow_mm3_s": 20}, {"filament_diameter_mm": 1.75}):
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -585,7 +587,7 @@ class HelperTest(unittest.TestCase):
                                       "printed_adaptive_pa": True,
                                       "adaptive_pa_profile_preheat": True,
                                       "profile_temperature_range": True,
-                                      "max_flow_then_adaptive_pa": True,
+                                      "max_flow_then_adaptive_pa": True, "real_feature_loops": True,
                                   "supported_nozzles_mm": [.4, .6],
                                   "pa_peak_limit_mm3_s": 24})
                     first = request(base, "POST", PAYLOAD)
@@ -609,3 +611,51 @@ class HelperTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HomingRetryTest(unittest.TestCase):
+    def error(self, text):
+        return HTTPError("http://k2/printer/gcode/script", 400, text, {}, None)
+
+    def test_retries_once_after_a_missed_y_touch(self):
+        from orca_auto_pa import home
+        sweep = Mock()
+        sweep.idle.return_value = True
+        sweep.send.side_effect = [self.error('{"code":"key22", "msg":"No trigger on y after full movement"}'), {}]
+        home(sweep)
+        self.assertEqual([call.args[0] for call in sweep.send.call_args_list], ["G28", "G28"])
+
+    def test_other_errors_and_repeat_misses_still_fail(self):
+        from orca_auto_pa import home
+        sweep = Mock()
+        sweep.idle.return_value = True
+        sweep.send.side_effect = [self.error("Printer is shutdown")]
+        with self.assertRaises(HTTPError):
+            home(sweep)
+        miss = self.error('{"code":"key22"}')
+        sweep.send.side_effect = [miss, miss]
+        with self.assertRaises(HTTPError):
+            home(sweep)
+        self.assertEqual(sweep.send.call_count, 3)
+
+
+class FinishRetractTest(unittest.TestCase):
+    def sweep(self, can_extrude, filament=True):
+        state = {"extruder": {"can_extrude": can_extrude},
+                 "filament_switch_sensor filament_sensor": {"filament_detected": filament}}
+        return Mock(), state
+
+    def test_retracts_a_hot_loaded_nozzle(self):
+        from orca_auto_pa import retract_before_cooling
+        sweep, state = self.sweep(True)
+        retract_before_cooling(sweep, state, .6, 40.)
+        self.assertIn("G1 E-0.6 F2400", sweep.send.call_args.args)
+
+    def test_skips_a_cold_or_empty_nozzle_and_never_raises(self):
+        from orca_auto_pa import retract_before_cooling
+        for sweep, state in (self.sweep(False), self.sweep(True, filament=False)):
+            retract_before_cooling(sweep, state, 1., 30.)
+            sweep.send.assert_not_called()
+        sweep, state = self.sweep(True)
+        sweep.send.side_effect = RuntimeError("Extrude below minimum temp")
+        retract_before_cooling(sweep, state, 1., 30.)

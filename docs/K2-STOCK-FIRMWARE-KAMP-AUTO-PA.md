@@ -21,7 +21,7 @@ Before KAMP probes, `START_PRINT` reasserts the bed target and the **140 °C** p
 | Material | Timed soak before probing |
 | --- | --- |
 | PLA | 6 min (360 s) |
-| PETG | 6 min (360 s) |
+| PETG | 8 min (480 s) |
 | ABS | None (0 s) |
 | ASA | None (0 s) |
 
@@ -41,11 +41,97 @@ START_PRINT EXTRUDER_TEMP=280 BED_TEMP=100 MATERIAL=ABS CHAMBER_TEMP=55 CHAMBER_
 
 The file has no bed or nozzle shutoff during startup or printing. The bed command after layer one repeats **100 °C**. `END_PRINT` shuts down the heaters. The review verified the file and the loaded macro without starting a print. Since the soak is set in Klipper, the same ABS file picks up the new policy without re-slicing.
 
+## Secure SSH access
+
+The K2 ships with a well-known root password, and its Dropbear SSH server accepts it from any device on the LAN. Change it, and use an SSH key for routine access. Run these steps while the printer is idle.
+
+1. **Back up the password file.** Over SSH, copy it somewhere you can restore from: `mkdir -p /mnt/UDISK/k2-before-passwd && cp -p /etc/shadow /mnt/UDISK/k2-before-passwd/ && chmod 600 /mnt/UDISK/k2-before-passwd/shadow`.
+2. **Add a key for your PC.** In PowerShell on Windows, `ssh-keygen -t ed25519 -f $env:USERPROFILE\.ssh\k2_ed25519` creates the key pair. Append the contents of `k2_ed25519.pub` to `/etc/dropbear/authorized_keys` on the printer and `chmod 600` the file. The K2's Dropbear reads root's keys from that file, not from `/root/.ssh/authorized_keys`. Test with `ssh -i $env:USERPROFILE\.ssh\k2_ed25519 -o BatchMode=yes root@<printer> echo ok`.
+3. **Change the password.** Run `ssh -t -i $env:USERPROFILE\.ssh\k2_ed25519 root@<printer> passwd` and type a new, long password twice. The key keeps working, so a typo cannot lock you out. `logread` shows `password for root changed by root`.
+4. **Check both logins.** `ssh -o PubkeyAuthentication=no root@<printer> exit` must accept the new password, and the key test from step 2 must still print `ok`.
+
+To undo, copy the saved `shadow` back to `/etc/shadow`. To remove the key, delete its line from `/etc/dropbear/authorized_keys`. A Creality firmware update can reset either one, so repeat these checks after updating.
+
 ## Official updates and restoration
 
 1. **Back up the active printer and presets.** Keep a copy of the clean stock config for the installed release, the current modified config and Klipper extras, the slicer presets, and the calibration reports off the printer. Record the printer and CFS versions. [OpenKlipper stock-return instructions](https://github.com/grant0013/K2-OpenKlipper/blob/main/docs/INSTALL.md#creality-firmware-updates)
 2. **Restore clean stock for the installed release and apply the official update.** Use Creality’s touchscreen OTA or documented USB procedure. Check the CFS version afterward because the update can upgrade the CFS too. Save a fresh stock backup before reapplying overlays. [Creality update guide](https://www.creality.com/blog/k2-series-cfs-firmware-upgrade-guide) · [Firmware downloads](https://www.creality.com/download/k2-series-3d-printer)
-3. **Reapply the reviewed changes while idle and with the heaters off.** Rebase KAMP on the new stock files and verify adaptive bounds. Reinstall the [calibration adapter](K2-STOCK-AUTO-CALIBRATION.md#restore-the-adapter) and [chamber heater overlay](K2-DIY-CHAMBER-HEATER.md#restore-or-roll-back). Use the new stock backup for rollback on that release.
-4. **Verify one path at a time.** Check the loaded `START_PRINT` soak schedule and confirm the bed wait and any chamber minimum wait come before `BED_MESH_CALIBRATE`. Check a small off-center adaptive mesh, Orca CFS mapping, and one calibration result. Check chamber output and shutoff with its AC supply isolated before a powered test.
+3. **Reapply the reviewed changes while idle and with the heaters off.** Rebase KAMP on the new stock files and verify adaptive bounds. Reinstall the [calibration adapter](K2-STOCK-AUTO-CALIBRATION.md#restore-the-adapter) and [chamber heater overlay](K2-DIY-CHAMBER-HEATER.md#restore-or-roll-back), and redo the [camera start script and Moonraker line](#camera-in-fluidd). Use the new stock backup for rollback on that release.
+4. **Verify one path at a time.** Check that the changed root password and SSH key still work, and redo [Secure SSH access](#secure-ssh-access) if either was reset. Check the loaded `START_PRINT` soak schedule and confirm the bed wait and any chamber minimum wait come before `BED_MESH_CALIBRATE`. Check a small off-center adaptive mesh, Orca CFS mapping, and one calibration result. Check chamber output and shutoff with its AC supply isolated before a powered test.
 
 The [1.1.8.3 KAMP archive](../K2-Stock-KAMP-F021/overlay-f021-1.1.8.3.tar.gz) pins KAMP-K2 to `ef8fd5d87580e4c43f9f09525d46203aa977ecf7` and checks the original file hashes. It matches the [`overlay`](../K2-Stock-KAMP-F021/overlay) folder, including the startup heating, soak and chamber `M141` macros (rebuilt Nov 27, 2026). `sh apply.sh` refuses to run unless the printer is idle with the nozzle, bed and chamber targets at zero. Its clean files are at `/mnt/UDISK/k2-stock-kamp-f021-before-overlay`. On that release, `sh apply.sh revert` from the extracted package restores the whole saved `printer.cfg` and `gcode_macro.cfg`. Back up later edits before using it. [KAMP-K2 update and rollback notes](https://github.com/grant0013/KAMP-K2/blob/ef8fd5d/docs/troubleshooting.md#after-a-creality-firmware-update)
+
+## TODO: gentle exhaust fan for filaments without chamber heating
+
+Check how the stock firmware runs the rear exhaust fans when the filament does not use chamber heating (PETG, PLA). The fans seem to switch to full speed above one chamber temperature and off below another, but this is not confirmed. Full-speed bursts are not ideal during a print. The goal is a steady low speed that keeps the chamber from overheating without high-speed bursts. Read the stock chamber fan sections and the `START_PRINT` chamber handling first, and log the fan speed against chamber temperature during a PETG print.
+
+## Camera in Fluidd
+
+The stock firmware no longer serves an MJPEG stream, so Fluidd cannot show the built-in camera on its own. `http://<printer>:8000/` returns an empty page. Creality's WebRTC endpoint `http://<printer>:8000/call/webrtc_local` still works, and [go2rtc](https://github.com/AlexxIT/go2rtc) (1.9.10 or later) converts it into a stream Fluidd can play. go2rtc runs on the printer and starts at boot.
+
+1. **Install go2rtc** in `/mnt/UDISK/go2rtc/`: the `go2rtc_linux_arm` build (ARMv7) and this `go2rtc.yaml`.
+
+   ```yaml
+   api:
+     listen: ":1984"
+     origin: "*"  # Fluidd is served from port 4408, a different origin.
+   rtsp:
+     listen: ""  # Not needed.
+   webrtc:
+     listen: ":8555"
+   streams:
+     k2: webrtc:http://127.0.0.1:8000/call/webrtc_local#format=creality
+   ```
+
+2. **Start it at boot** with `/etc/init.d/go2rtc`, then run `/etc/init.d/go2rtc enable` and `/etc/init.d/go2rtc start`:
+
+   ```sh
+   #!/bin/sh /etc/rc.common
+   START=99
+   USE_PROCD=1
+
+   start_service() {
+   	procd_open_instance
+   	procd_set_param command /mnt/UDISK/go2rtc/go2rtc -config /mnt/UDISK/go2rtc/go2rtc.yaml
+   	procd_set_param respawn 3600 10 0
+   	procd_close_instance
+   }
+   ```
+
+   Check the stream at `http://<printer>:1984/stream.html?src=k2`.
+3. **Add the camera in Fluidd** under Settings → Cameras: service **WebRTC (go2rtc)**, stream URL `http://<printer>:1984/stream.html?src=k2`. Snapshots need ffmpeg, which the printer does not have, so only the live view works.
+4. **Patch Moonraker so Fluidd shows it.** Fluidd 1.30 only shows cameras with `enabled` set, and Creality's Moonraker 1.0.5 drops that field. Add one line at the end of `WebCam.__init__` in `/usr/share/moonraker/components/webcam.py`, after `self.source`:
+
+   ```python
+   self.enabled: bool = kwargs.get("enabled", True)
+   ```
+
+   Back up the file first. The verified stock file has SHA-256 `8afaf0491fd587e2f9c13b33a58ae7864afbcf18c0bd667133030b840c6dcb8e`; the patched file has `57e21ded5315f37a7d00369d6d20a33930ee4b59c11a52d4b03b18d85de154fd`. Then restart Moonraker while idle (`/etc/init.d/moonraker restart`). This does not restart Klipper.
+
+go2rtc connects to the camera only while someone is watching. With one viewer, go2rtc and the stock camera service add about 7% of the printer's CPU (27% busy without go2rtc, 34% with one viewer, idle printer) and go2rtc uses about 30 MB of memory. A firmware update may remove `/etc/init.d/go2rtc` and the Moonraker line; `/mnt/UDISK/go2rtc` stays.
+
+## TODO: Fluidd "docs forbidden" warning
+
+When Fluidd connects, it warns `Access to file docs forbidden by reserved path 'moonraker'`. Moonraker blocks its own install folder, which it works out as two levels above `utils.py`. Creality installed Moonraker directly in `/usr/share/moonraker`, so that comes out as all of `/usr/share`. Fluidd's **docs** (`/usr/share/klipper/docs`) and **config_examples** (`/usr/share/klipper/config`) folders sit inside it and are refused. Printing, configs, G-code files and logs are not affected. A small Moonraker patch could limit the blocked folder to `/usr/share/moonraker`, but it would be another change to redo after every firmware update. Decide whether it is worth it.
+
+## TODO: optical bed sensor (`[z_align]`)
+
+The bed has an optical sensor near the bottom of its travel, set up in the stock `printer.cfg` as Creality's `[z_align]` module.
+
+- **Wiring and limits:** `endstop_pin_z: PA15` on the main MCU. The module supports up to four sensors. The bottom-travel safety limit is `position_max` (270) minus `zmax_safe_pox_diff` (2).
+- **Movement:** it lowers the bed at 10 mm/s, rises 10 mm after the first trigger, then probes at 10 mm/s. It filters over 10 trigger readings, makes up to 5 attempts, and allows 10 steps (0.025 mm) of mismatch between sensors.
+- **Moonraker:** registers a related `/printer/zdown_force_stop` endpoint.
+
+To document:
+
+- What it does, and when the stock macros, print start or end, and the screen call it.
+- Its G-code commands and parameters.
+- Whether it levels or squares the Z axes, or only finds the bed's lowest position.
+- How repeatable its trigger point is.
+
+Possible extra uses to check:
+
+- A safe-bottom check before long Z moves.
+- Measuring Z travel, to catch skipped Z steps after a print.
+- A quick check of the bed-to-frame distance after a nozzle or bed change.
+- A reference for drift in long calibrations.

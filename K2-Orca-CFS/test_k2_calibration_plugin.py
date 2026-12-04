@@ -13,8 +13,8 @@ sys.modules.setdefault("orca", orca)
 import k2_calibration_plugin as plugin  # noqa: E402
 
 EDITED = types.SimpleNamespace(name="another preset", is_dirty=False)
-WALLS = {"outer": {"flow": 25., "speed": 200., "acceleration": 2500., "corner_velocity": 0.},
-         "inner": {"flow": 40., "speed": 300., "acceleration": 6000., "corner_velocity": 0.}}
+LOOPS = {"outer_wall": {"flow": 25., "speed": 200., "acceleration": 5000., "corner_velocity": 0.},
+         "inner_wall": {"flow": 40., "speed": 300., "acceleration": 5000., "corner_velocity": 0.}}
 SLOT = {"slot": "1C", "material": "ABS", "max_flow": True, "pa_peak_limit_mm3_s": 48}
 
 
@@ -48,9 +48,16 @@ class ProfileTest(unittest.TestCase):
         preset = Preset(nozzle_temperature=["265"], nozzle_temperature_range_low=None)
         self.assertEqual(plugin.calibration_profile(preset, EDITED)["temperature"], 265)
 
-    def test_other_materials_are_rejected(self):
-        with self.assertRaisesRegex(ValueError, "PETG and ABS"):
-            plugin.calibration_profile(Preset(filament_type="PLA"), EDITED)
+    def test_any_filament_type_is_accepted(self):
+        for material in ("PLA", "PETG-CF", "ASA", "TPU"):
+            with self.subTest(material=material):
+                self.assertEqual(plugin.calibration_profile(Preset(filament_type=material), EDITED)["material"],
+                                 material)
+
+    def test_a_missing_or_odd_filament_type_is_rejected(self):
+        for material in ("", "PLA SILK", None):
+            with self.subTest(material=material), self.assertRaisesRegex(ValueError, "filament type"):
+                plugin.calibration_profile(Preset(filament_type=material), EDITED)
 
 
 class RequestTest(unittest.TestCase):
@@ -59,11 +66,11 @@ class RequestTest(unittest.TestCase):
         payload = plugin.request_for("pressure_advance", profile, SLOT, "192.0.2.10", .6, 20., 0.)
         self.assertEqual((payload["kind"], payload["max_flow_mm3_s"]), ("pressure_advance", 20.))
 
-    def test_max_flow_then_adaptive_pa_sends_walls_and_seed(self):
+    def test_max_flow_then_adaptive_pa_sends_loops_and_seed(self):
         profile = plugin.calibration_profile(Preset(), EDITED)
-        payload = plugin.request_for("flow_then_pa", profile, SLOT, "192.0.2.10", .6, 0., 0., walls=WALLS)
+        payload = plugin.request_for("flow_then_pa", profile, SLOT, "192.0.2.10", .6, 0., 0., loops=LOOPS)
         self.assertEqual((payload["kind"], payload["temperature_c"], payload["pa_seed"]), ("flow_then_pa", 250, .045))
-        self.assertEqual(payload["walls"], WALLS)
+        self.assertEqual(payload["loops"], LOOPS)
 
     def test_auto_pa_uses_the_slot_flow_limit(self):
         profile = plugin.calibration_profile(Preset(filament_max_volumetric_speed=["60"]), EDITED)
@@ -76,13 +83,16 @@ class DescribeTest(unittest.TestCase):
             "boundary_median_abs_iq": 1.1}
 
     def test_combined_result_applies_flow_and_adaptive_model(self):
-        adaptive = {"points": [{"wall": "outer", "acceleration": 2500, "flow": 25, "pa": .05,
-                                "selected_scores": [.1, .1], "measured_flow": 25}], "complete_grid": True}
+        adaptive = {"points": [{"feature": feature, "acceleration": 5000, "flow": flow, "pa": .05,
+                                "selected_scores": [.1, .1], "measured_flow": flow * .97}
+                               for feature, flow in (("outer_wall", 16.67), ("inner_wall", 23.))],
+                    "complete_grid": True}
         text, changes = plugin.describe_result(
             "flow_then_pa", {"max_flow": self.FLOW, "adaptive_pa": adaptive, "pa_state": "complete", "pa_message": ""}, {})
-        self.assertIn("Adaptive PA with wall flow capped", text)
+        self.assertIn("Auto Adaptive PA with flows capped", text)
         self.assertEqual(changes["filament_max_volumetric_speed"], "30")
         self.assertEqual(changes["adaptive_pressure_advance"], "1")
+        self.assertIn("0.0500,16.67,5000", changes["adaptive_pressure_advance_model"])
 
     def test_skipped_adaptive_step_still_reports_max_flow(self):
         text, changes = plugin.describe_result(
@@ -133,6 +143,78 @@ class PollingTest(unittest.TestCase):
         calls, statuses = self.run_job(replies, clock)
         self.assertEqual(calls[-1], "DELETE")
         self.assertTrue(statuses[-2].startswith("Calibration could not finish. Lost contact"))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+# The resolved settings of the 0.30 mm K2 0.6 nozzle process used for real prints.
+BOWL = {"layer_height": "0.3", "line_width": "0.62", "outer_wall_line_width": "0.62", "inner_wall_line_width": "0.62",
+        "sparse_infill_line_width": "0.62", "internal_solid_infill_line_width": "0.62",
+        "outer_wall_speed": "100", "inner_wall_speed": "150", "small_perimeter_speed": "50%",
+        "sparse_infill_speed": "120", "internal_solid_infill_speed": "150",
+        "default_acceleration": "12000", "outer_wall_acceleration": "5000", "inner_wall_acceleration": "5000",
+        "sparse_infill_acceleration": "100%", "internal_solid_infill_acceleration": "100%",
+        "machine_max_acceleration_extruding": "20000,20000", "default_jerk": "12", "outer_wall_jerk": "8",
+        "inner_wall_jerk": "8", "infill_jerk": "12", "travel_speed": "500", "travel_acceleration": "12000",
+        "accel_to_decel_enable": "1", "accel_to_decel_factor": "100%", "wall_sequence": "inner-outer-inner wall",
+        "print_flow_ratio": "1", "retraction_length": "1.5", "retraction_speed": "30", "deretraction_speed": "30",
+        "retract_restart_extra": "0", "z_hop": "0.4", "wipe": "1", "wipe_distance": "2", "retract_before_wipe": "70%"}
+PETG = {"filament_flow_ratio": ["0.97"], "fan_min_speed": ["10"], "fan_max_speed": ["30"],
+        "fan_cooling_layer_time": ["30"], "slow_down_layer_time": ["1"], "close_fan_the_first_x_layers": ["1"],
+        "additional_cooling_fan_speed": ["0"], "filament_retraction_length": ["nil"], "textured_plate_temp": ["70"]}
+
+
+class Bundle:
+    def __init__(self, **changes):
+        self.values = {**BOWL, **changes}
+
+    def full_config_value(self, key):
+        return self.values.get(key)
+
+
+class TowerTest(unittest.TestCase):
+    def test_loops_use_the_real_feature_settings(self):
+        loops, notes = plugin.tower_loops(Bundle(), .6, 23.)
+        self.assertEqual(set(loops), {"outer_wall", "inner_wall", "slowed_outer_wall", "sparse_infill", "solid_infill"})
+        self.assertAlmostEqual(loops["outer_wall"]["flow"], 16.6686, places=3)
+        self.assertEqual((loops["inner_wall"]["flow"], loops["solid_infill"]["flow"]), (23., 23.))
+        self.assertAlmostEqual(loops["slowed_outer_wall"]["speed"], 50.)
+        self.assertAlmostEqual(loops["sparse_infill"]["flow"], 20.0023, places=3)
+        self.assertEqual((loops["sparse_infill"]["acceleration"], loops["sparse_infill"]["corner_velocity"]), (12000., 12.))
+        self.assertEqual(loops["outer_wall"]["acceleration"], 5000.)
+        self.assertEqual(notes, [])
+
+    def test_an_acceleration_with_one_flow_is_left_out(self):
+        loops, notes = plugin.tower_loops(Bundle(sparse_infill_speed="150"), .6, 23.)
+        self.assertNotIn("sparse_infill", loops)
+        self.assertNotIn("solid_infill", loops)
+        self.assertIn("Orca ignores", notes[-1])
+
+    def test_capped_infill_keeps_one_loop_and_pairs_with_gap_fill(self):
+        # A 19 mm³/s filament caps sparse and solid infill to one flow; gap fill gives 12,000 mm/s² its second flow.
+        loops, notes = plugin.tower_loops(Bundle(gap_infill_speed="50"), .6, 19.)
+        self.assertEqual({f for f, v in loops.items() if v["acceleration"] == 12000.}, {"sparse_infill", "gap_fill"})
+        self.assertEqual(loops["sparse_infill"]["flow"], 19.)
+        self.assertAlmostEqual(loops["gap_fill"]["flow"], 8.3343, places=3)
+        self.assertIn("same flow and acceleration", notes[0])
+
+    def test_gap_fill_is_left_out_when_its_acceleration_already_has_two_flows(self):
+        loops, _ = plugin.tower_loops(Bundle(gap_infill_speed="150"), .6, 23.)
+        self.assertNotIn("gap_fill", loops)
+        self.assertEqual({f for f, v in loops.items() if v["acceleration"] == 12000.}, {"sparse_infill", "solid_infill"})
+
+    def test_print_settings_follow_the_printer_unless_the_filament_overrides(self):
+        retraction, settings = plugin.tower_print_settings(Bundle(), Preset(**PETG), "textured_plate")
+        self.assertEqual(retraction, {"retraction_mm": 1.5, "retraction_speed_mm_s": 30.})
+        self.assertEqual((settings["z_hop_mm"], settings["wipe_mm"]), (.4, 2.))
+        self.assertAlmostEqual(settings["wipe_retract_fraction"], .3)
+        self.assertAlmostEqual(settings["flow_ratio"], .97)
+        self.assertFalse(settings["outer_wall_first"])
+        self.assertEqual(settings["bed_temperature_other_c"], 70)
+        override = plugin.tower_print_settings(Bundle(), Preset(**{**PETG, "filament_retraction_length": ["0.8"]}))[0]
+        self.assertEqual(override["retraction_mm"], .8)
 
 
 if __name__ == "__main__":

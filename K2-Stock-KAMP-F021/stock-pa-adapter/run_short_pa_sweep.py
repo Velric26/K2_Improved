@@ -9,12 +9,14 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from analyze_sweep import score
+from materials import (DEFAULT_SWEEP_CENTER, DEFAULT_TEMPERATURE, SWEEP_CENTERS, TEMPERATURES, codes_for,
+                       lookup)
 
 
 STATE = (
     "/printer/objects/query?print_stats=state&virtual_sdcard=is_active"
     "&pause_resume=is_paused&webhooks=state&toolhead=homed_axes,position,axis_maximum,max_accel,max_accel_to_decel"
-    "&extruder=temperature,target,nozzle_diameter,pressure_advance,smooth_time&heater_bed=target"
+    "&extruder=temperature,target,nozzle_diameter,pressure_advance,smooth_time,can_extrude&heater_bed=target"
     "&filament_switch_sensor%20filament_sensor=filament_detected"
     "&box=state,enable,filament,map,T1&k2_stock_pa_capture"
 )
@@ -25,10 +27,7 @@ MAX_EDGE_EXPANSIONS = 4
 MAX_CAPTURE_ATTEMPTS = 6
 CALIBRATION_LIMITS = (500., 100.)
 CALIBRATION_SMOOTH = .040
-PROFILES = {"PETG": ("000003", 240, 50), "ABS": ("000004", 280, 57)}
-# Creality's own ABS reports 007001 while the generic ABS reports 000004. Both use the ABS profile.
-MATERIAL_CODES = {"PETG": ("000003",), "ABS": ("000004", "007001")}
-SLOT_MATERIALS = {"A": "PETG", "D": "ABS"}
+SLOT_MATERIALS = {"A": "PETG", "D": "ABS"}  # For the command-line sweep.
 BASE_FEED = (2.0, 5.0, 2.0)
 MOTION = ((115.34, 24, .85), (115.94, 60, .60), (116.28, 24, .85))
 
@@ -83,7 +82,9 @@ class Sweep:
         self.folder = folder
         self.slot = slot
         self.material = material or SLOT_MATERIALS[slot]
-        self.material_code, self.temperature, self.center = PROFILES[self.material]
+        self.material_code = None  # The slot's CFS code, read by check_slot.
+        self.temperature = lookup(TEMPERATURES, self.material, DEFAULT_TEMPERATURE)
+        self.center = lookup(SWEEP_CENTERS, self.material, DEFAULT_SWEEP_CENTER)
         self.run_name = f"{self.material.lower()}_{slot.lower()}_short{stamp}"
         self.check_cancel = check_cancel
         self.results = {}
@@ -105,7 +106,8 @@ class Sweep:
         return self.read("/printer/gcode/script", {"script": "\n".join(lines)}, timeout)["result"]
 
     def status(self):
-        return self.read(STATE)["result"]["status"]
+        # The query includes the CFS, whose replies stall for seconds while its bus retries.
+        return self.read(STATE, timeout=30)["result"]["status"]
 
     @staticmethod
     def idle(state):
@@ -149,9 +151,11 @@ class Sweep:
         box = state["box"]
         slot_address = f"T1{self.slot}"
         index = "ABCD".index(self.slot)
+        code = box["T1"]["material_type"][index]
         if (box["state"] != "connect" or box["map"][slot_address] != slot_address
-                or box["T1"]["material_type"][index] not in MATERIAL_CODES[self.material]):
+                or code not in codes_for(self.material)):
             raise RuntimeError(f"Expected {self.material} in connected CFS slot 1{self.slot}.")
+        self.material_code = code
 
     def check_filament(self, state):
         self.check_slot(state)

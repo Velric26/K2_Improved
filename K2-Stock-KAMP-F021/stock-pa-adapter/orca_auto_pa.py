@@ -1,21 +1,28 @@
 """Loopback companion for Orca's stock K2 extrusion calibrations."""
 
 import argparse
+import atexit
+import faulthandler
 import json
 import math
+import signal
 import sys
+import traceback
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from adaptive_pa_motion import PRINT_CAPABILITY as WALL_CAPABILITY, PRINT_COMMAND as WALL_COMMAND
-from run_adaptive_pa import END_RESTORE, chamber_target, grid as wall_grid, measure as measure_walls, validate_coupon
+from run_adaptive_pa import END_RESTORE, chamber_target, grid as wall_grid, measure as measure_walls, print_settings
+from run_adaptive_pa import retraction, validate_coupon
 from run_direct_pa_refinement import measure as measure_direct, rank as rank_direct
 from run_max_flow import COMMAND as CURRENT_FLOW_COMMAND, HOST_LIMITS, MIN_FLOW, SLOT_SUPPORT, MaxFlowRun, probe_ceiling
-from run_short_pa_sweep import MATERIAL_CODES, MOTION, PROFILES, SENSOR, Sweep, limit_command, motion_limits, preset_flows, require_nozzle
+from materials import CFS_MATERIALS, MATERIAL_TYPES
+from run_short_pa_sweep import MOTION, SENSOR, Sweep, limit_command, motion_limits, preset_flows, require_nozzle
 
 PA_PEAK_LIMIT = 24
 EXTENDED_PA_SUPPORT = "measured Max Flow peak"  # Capability advertised by the installed adapter.
@@ -32,7 +39,7 @@ def pa_peak_limit(slot, material, temperature, nozzle_mm):
 
 
 def unverified_cleanup(sweep, failure, bed_heated):
-    """Stop the run if the printer is not idle, keeping the original error and cutting heaters when safe."""
+    """Return the printer state if idle; otherwise stop the run, keeping the original error and cutting heaters when safe."""
     try:
         state = sweep.status()
     except Exception as error:
@@ -40,7 +47,7 @@ def unverified_cleanup(sweep, failure, bed_heated):
             raise
         raise type(failure)(f"{failure} Cleanup could not reach the printer ({error}).") from failure
     if sweep.idle(state):
-        return
+        return state
     heaters_off = False
     if state["print_stats"]["state"] != "printing":
         try:
@@ -55,14 +62,61 @@ def unverified_cleanup(sweep, failure, bed_heated):
     raise (Cancelled if isinstance(failure, Cancelled) else RuntimeError)(message) from failure
 
 
-def cap_walls(walls, flow):
+def retract_before_cooling(sweep, state, length, speed):
+    """Pull the filament back while the nozzle is still hot, so it does not ooze as it cools."""
+    try:
+        if state["extruder"]["can_extrude"] is True and state[SENSOR]["filament_detected"] is True:
+            sweep.send("SAVE_GCODE_STATE NAME=k2_finish_retract", "M83", f"G1 E-{length:g} F{speed * 60:.0f}", "M400",
+                       "RESTORE_GCODE_STATE NAME=k2_finish_retract MOVE=0")
+    except Exception:
+        pass  # The heaters must still switch off below, whatever happens here.
+
+
+TOWER_PARK_LIFT_MM = 20.
+# Rear centre of the plate, 90 mm behind the tower. The purge position (Y291.5) is outside the toolhead's
+# normal Y limit of 262 once the printer is not in its purge state, so Klipper rejects a move there.
+TOWER_PARK_XY = (130., 250.)
+
+
+def park_away_from_tower(sweep, state):
+    """Lift above the printed tower and move to the rear purge position, leaving the tower in place."""
+    head = state["toolhead"]
+    if not sweep.idle(state) or head["homed_axes"] != "xyz":
+        return
+    movement = sweep.read("/printer/objects/query?gcode_move=position,gcode_position")["result"]["status"]["gcode_move"]
+    origin = [absolute - logical for absolute, logical in zip(movement["position"], movement["gcode_position"])]
+    sweep.send("SAVE_GCODE_STATE NAME=k2_calibration_park")
+    try:
+        sweep.send("M220 S100", "G91", f"G1 Z{TOWER_PARK_LIFT_MM:g} F600", "G90",
+                   f"G1 X{TOWER_PARK_XY[0] - origin[0]:.6f} Y{TOWER_PARK_XY[1] - origin[1]:.6f} F6000", "M400")
+    finally:
+        sweep.send("RESTORE_GCODE_STATE NAME=k2_calibration_park MOVE=0")
+    position = sweep.status()["toolhead"]["position"]
+    if abs(position[0] - TOWER_PARK_XY[0]) > .5 or abs(position[1] - TOWER_PARK_XY[1]) > .5:
+        raise RuntimeError("Could not verify the toolhead parked away from the tower.")
+
+
+def cap_loops(loops, flow):
+    """Slow every tower loop above the measured Max Flow down to it.
+
+    Capping can leave an acceleration with one distinct flow, which Orca's model ignores, so loops in
+    such a group are dropped. The outer and inner walls are always kept.
+    """
     capped = {}
-    for wall, settings in walls.items():
+    for feature, settings in loops.items():
         settings = dict(settings)
         if settings["flow"] > flow:
             settings["speed"] = settings["speed"] * flow / settings["flow"]
             settings["flow"] = flow
-        capped[wall] = settings
+        capped[feature] = settings
+    groups = {}
+    for feature, settings in capped.items():
+        groups.setdefault(settings["acceleration"], {})[feature] = round(settings["flow"], 2)
+    for flows in groups.values():
+        if len(set(flows.values())) < 2:
+            for feature in flows:
+                if feature not in ("outer_wall", "inner_wall"):
+                    del capped[feature]
     return capped
 
 
@@ -70,8 +124,8 @@ def check_request(payload, printer_host):
     if not isinstance(payload, dict) or payload.get("printer") != printer_host:
         raise ValueError("The calibration helper is configured for a different K2.")
     slot, material = payload.get("slot"), payload.get("material")
-    if slot not in ("1A", "1B", "1C", "1D") or material not in ("ABS", "PETG"):
-        raise ValueError("Select an ABS or PETG spool in CFS unit 1.")
+    if slot not in ("1A", "1B", "1C", "1D") or material not in MATERIAL_TYPES:
+        raise ValueError("Select a spool in CFS unit 1 whose CFS material matches the filament preset type.")
     mode = payload.get("kind", "pressure_advance")
     if mode not in ("pressure_advance", "max_flow", "flow_then_pa", "adaptive_pa"):
         raise ValueError("Unknown K2 calibration type.")
@@ -101,11 +155,28 @@ def check_request(payload, printer_host):
         limit = pa_peak_limit(slot[1], material, payload["temperature_c"], payload["nozzle_mm"])
         if payload["max_flow_mm3_s"] > limit:
             raise ValueError(f"Continuous Auto PA supports a peak at or below {limit:g} mm³/s.")
+    for key, low, high in (("retraction_mm", 0, 5), ("retraction_speed_mm_s", 5, 100)):
+        if key in payload and (type(payload[key]) not in (int, float) or not low <= payload[key] <= high):
+            raise ValueError(f"Set the filament retraction between {low:g} and {high:g} ({key}).")
     if mode in ("adaptive_pa", "flow_then_pa"):
         limit = pa_peak_limit(slot[1], material, payload["temperature_c"], payload["nozzle_mm"])
         wall_grid({**payload, "max_flow_mm3_s": limit} if mode == "flow_then_pa" else payload, limit)
         validate_coupon(payload)
     return slot[1], material
+
+
+def home(sweep):
+    """G28, retried once if the K2's sensorless Y homing misses (key22).
+
+    After a Klipper restart or reboot, the first Y homing finds the stop at full speed but often
+    misses the slower second touch. A second G28 then succeeds.
+    """
+    try:
+        sweep.send("G28", "M400", timeout=150)
+    except HTTPError as error:
+        if "key22" not in str(error) or not sweep.idle(sweep.status()):
+            raise
+        sweep.send("G28", "M400", timeout=150)
 
 
 def prepare_slot(sweep, state, recover_unassigned=False):
@@ -122,7 +193,7 @@ def prepare_slot(sweep, state, recover_unassigned=False):
             raise RuntimeError("The nozzle detects filament, but the K2 cannot confirm CFS unit 1 as its source.")
 
     if state["toolhead"]["homed_axes"] != "xyz":
-        sweep.send("G28", "M400", timeout=150)
+        home(sweep)
     check_cancel()
     sweep.send("BOX_GO_TO_EXTRUDE_POS", "M400")
     if current != sweep.slot or not detected:
@@ -234,8 +305,9 @@ def run_calibration(host, output, request, cancel, update):
         extruder = settings["result"]["status"]["configfile"]["settings"]["extruder"]
         if adaptive:
             machine = settings["result"]["status"]["configfile"]["settings"]["printer"]
+            ratio = print_settings(request)["flow_ratio"]
             if (not math.isclose(diameter, extruder["filament_diameter"], rel_tol=.005)
-                    or any(point["flow"] / point["speed"] > extruder["max_extrude_cross_section"]
+                    or any(point["flow"] * ratio / point["speed"] > extruder["max_extrude_cross_section"]
                            or point["speed"] > machine["max_velocity"] or point["acceleration"] > machine["max_accel"]
                            for point in conditions)):
                 raise RuntimeError("Adaptive PA targets exceed the configured movement or extrusion limits.")
@@ -299,7 +371,9 @@ def run_calibration(host, output, request, cancel, update):
         check_cancel()
     finally:
         failure = sys.exc_info()[1]
-        unverified_cleanup(sweep, failure, adaptive)
+        idle_state = unverified_cleanup(sweep, failure, adaptive)
+        if not (adaptive and direct_report.get("retracted")):  # Adaptive PA retracts when it parks on the tower.
+            retract_before_cooling(sweep, idle_state, *retraction(request))
         cleanup = ["M104 S0"]
         restore_chamber = False
         if adaptive:
@@ -324,7 +398,10 @@ def run_calibration(host, output, request, cancel, update):
             raise RuntimeError("Could not verify nozzle shutdown and restoration of the original pressure advance.")
         if restore_chamber and chamber_target(sweep) != original_chamber:
             raise RuntimeError("Could not verify restoration of the original chamber target.")
-        sweep.park_after_purge(final_state)
+        if adaptive and direct_report.get("coupon_started"):
+            park_away_from_tower(sweep, final_state)
+        else:
+            sweep.park_after_purge(final_state)
         if (((direct or adaptive) and motion_limits(final_state) != original_limits)
                 or ((direct or adaptive or find_max_flow) and final_state["heater_bed"]["target"])):
             raise RuntimeError("Could not verify the original motion limits and bed heater state.")
@@ -378,9 +455,14 @@ def run_job(host, output, request, cancel, update):
     if measured is None:
         return result
 
-    walls = cap_walls(request["walls"], measured)
-    adaptive_request = {**request, "kind": "adaptive_pa", "max_flow_mm3_s": measured, "walls": walls}
-    result["walls"] = walls
+    loops = cap_loops(request["loops"], measured)
+    adaptive_request = {**request, "kind": "adaptive_pa", "max_flow_mm3_s": measured, "loops": loops}
+    result["loops"] = loops
+    try:
+        wall_grid(adaptive_request, measured)
+    except ValueError as error:
+        result["pa_message"] = f"Adaptive PA was skipped: capped at {measured:g} mm³/s, {error}"
+        return result
     if cancel.is_set():
         result.update(pa_state="canceled", pa_message="Adaptive PA was canceled before starting.")
         return result
@@ -405,13 +487,12 @@ def calibration_setup(host, output):
     if box["state"] != "connect":
         raise RuntimeError("CFS unit 1 is disconnected.")
     unit = box["T1"]
-    materials = {code: name for name, codes in MATERIAL_CODES.items() for code in codes}
     slots = []
     for index, letter in enumerate("ABCD"):
         address = f"1{letter}"
         if box["map"].get("T" + address) != "T" + address:
             continue
-        material = materials.get(unit["material_type"][index])
+        material = CFS_MATERIALS.get(unit["material_type"][index])
         if material is None:
             continue
         limit = pa_peak_limit(letter, material, None, nozzle_mm)
@@ -456,7 +537,9 @@ class CalibrationServer(ThreadingHTTPServer):
         except Cancelled as error:
             outcome = {"state": "canceled", "message": str(error)}
         except Exception as error:
-            outcome = {"state": "failed", "message": str(error)}
+            # Keep the full traceback: messages such as "timed out" do not say which call failed.
+            traceback.print_exc(file=sys.stderr)
+            outcome = {"state": "failed", "message": str(error) or type(error).__name__}
         with self.lock:
             self.jobs[job_id].update(outcome)
             self.active_id = None
@@ -528,7 +611,7 @@ class Handler(BaseHTTPRequestHandler):
                              "printed_adaptive_pa": True,
                              "adaptive_pa_profile_preheat": True,
                              "profile_temperature_range": True,
-                             "max_flow_then_adaptive_pa": True,
+                             "max_flow_then_adaptive_pa": True, "real_feature_loops": True,
                              "supported_nozzles_mm": SUPPORTED_NOZZLES_MM,
                              "pa_peak_limit_mm3_s": PA_PEAK_LIMIT})
             return
@@ -566,6 +649,27 @@ def watch_for_stalls(tick=STALL_TICK_S, report=STALL_REPORT_S, clock=time.monoto
             rounds -= 1
 
 
+def log_lifecycle(interval=60, log=lambda text: print(text, file=sys.stderr, flush=True)):
+    """Leave a trail in the error log: crashes, signals, exit, and a heartbeat that dates a silent kill."""
+    faulthandler.enable()
+    atexit.register(lambda: log(f"[{time.strftime('%d/%b/%Y %H:%M:%S')}] Companion exiting."))
+    threading.excepthook = lambda args: log(f"[{time.strftime('%d/%b/%Y %H:%M:%S')}] Thread {args.thread.name} "
+                                            f"failed: {args.exc_type.__name__}: {args.exc_value}")
+    for name in ("SIGTERM", "SIGBREAK", "SIGHUP"):
+        number = getattr(signal, name, None)
+        if number is not None:
+            def handler(received, frame):
+                log(f"[{time.strftime('%d/%b/%Y %H:%M:%S')}] Companion received {signal.Signals(received).name}.")
+                raise SystemExit(1)
+            signal.signal(number, handler)
+
+    def beat():
+        while True:
+            time.sleep(interval)
+            log(f"[{time.strftime('%d/%b/%Y %H:%M:%S')}] Companion alive.")
+    threading.Thread(target=beat, daemon=True).start()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True, help="Moonraker URL for the stock K2.")
@@ -576,6 +680,7 @@ def main():
     with CalibrationServer(args.port, args.host, args.output) as server:
         print(f"Orca Auto PA listening on 127.0.0.1:{args.port}", flush=True)
         threading.Thread(target=watch_for_stalls, daemon=True).start()
+        log_lifecycle()
         server.serve_forever()
 
 
