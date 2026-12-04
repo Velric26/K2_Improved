@@ -253,13 +253,18 @@ def get_profile(bundle, name):
 
 
 def filament_color(preset):
-    """The preset's filament colour as #rrggbb, or None when it has none."""
-    try:
-        value = scalar(preset.config_value("filament_colour"))
-    except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
-        return None
-    if isinstance(value, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?", value.strip()):
-        return value.strip()[:7].lower()
+    """The preset's colour as #rrggbb, or None when it has none.
+
+    A filament preset keeps its colour in default_filament_colour (Orca's "Default color");
+    filament_colour is the colour a project assigns, which user presets rarely set.
+    """
+    for key in ("default_filament_colour", "filament_colour"):
+        try:
+            value = scalar(preset.config_value(key))
+        except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
+            continue
+        if isinstance(value, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?", value.strip()):
+            return value.strip()[:7].lower()
     return None
 
 

@@ -66,7 +66,12 @@ class ColorTest(unittest.TestCase):
         for stored, shown in ((["#72A530"], "#72a530"), ("#FFA800CC", "#ffa800"), (None, None), ([""], None),
                               (["red"], None), (["#12345"], None)):
             with self.subTest(stored=stored):
-                self.assertEqual(plugin.filament_color(Preset(filament_colour=stored)), shown)
+                self.assertEqual(plugin.filament_color(Preset(default_filament_colour=stored)), shown)
+
+    def test_the_preset_default_colour_comes_before_a_project_colour(self):
+        self.assertEqual(plugin.filament_color(Preset(default_filament_colour=["#3ACA00"],
+                                                      filament_colour=["#F2754E"])), "#3aca00")
+        self.assertEqual(plugin.filament_color(Preset(filament_colour=["#F2754E"])), "#f2754e")
 
     def test_the_page_draws_a_square_in_both_dropdowns(self):
         for picker in ('id="preset-color"', 'id="slot-color"', "paint('preset', preset?.color)",
