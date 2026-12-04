@@ -352,6 +352,7 @@ def run_calibration(host, output, request, cancel, update):
                                                   or direct_report.get("searches"))
                 or (flow_run and flow_run.started_capture)):
             sweep.send(f"STOCK_PA_CAPTURE WINDOWS=4 NAME=orca_direct_handoff_{stamp}")
+            sweep.remove_capture(f"stock_pa_orca_direct_handoff_{stamp}.json")
             final_state = sweep.status()
             sweep.check_filament(final_state)
             if final_state["toolhead"]["homed_axes"] != "xyz" or not final_state["k2_stock_pa_capture"]["samples"]:

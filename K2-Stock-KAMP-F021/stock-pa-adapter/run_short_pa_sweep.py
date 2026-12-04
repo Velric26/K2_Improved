@@ -67,6 +67,15 @@ def preset_flows(maximum, diameter, lower_flow=None):
     return (normal * .4, normal, normal * .4), (peak * .55, peak, peak * .55)
 
 
+def download_capture(sweep, filename, folder=None, timeout=8, **extra):
+    """Save a capture from the printer's config folder in the report folder, then delete it on the printer."""
+    data = sweep.read(f"/server/files/config/{filename}", timeout=timeout)
+    data.update(extra)
+    ((folder or sweep.folder) / filename).write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+    sweep.remove_capture(filename)
+    return data
+
+
 def extrusion_moves(feeds):
     # Keep the stock purge-bin stroke and ramp durations. Only E lengths change.
     lengths = [math.floor(speed * segment[2] * 1e6 + 1e-9) / 1e6
@@ -101,6 +110,14 @@ class Sweep:
         request = Request(self.host + route, data, headers={"Content-Type": "application/json"})
         with urlopen(request, timeout=timeout) as response:
             return json.load(response)
+
+    def remove_capture(self, filename):
+        """Delete a capture in the printer's config folder. A failure only leaves the file there."""
+        try:
+            with urlopen(Request(f"{self.host}/server/files/config/{filename}", method="DELETE"), timeout=8):
+                pass
+        except OSError as exc:
+            print(f"Could not delete {filename} on the printer: {exc}", flush=True)
 
     def send(self, *lines, timeout=90):
         return self.read("/printer/gcode/script", {"script": "\n".join(lines)}, timeout)["result"]
@@ -213,14 +230,12 @@ class Sweep:
         self.extruded_mm += count * sum(lengths)
         for name in names:
             filename = f"stock_pa_{name}.json"
-            data = self.read(f"/server/files/config/{filename}")
-            data["filament_feed_mm_s"] = self.feeds
+            extra = {"filament_feed_mm_s": self.feeds}
             if self.original_limits is not None:
-                data["calibration_motion"] = dict(xy_accel_mm_s2=CALIBRATION_LIMITS[0],
-                                                  accel_to_decel_mm_s2=CALIBRATION_LIMITS[1], smooth_time_s=smooth)
-            path = self.folder / filename
-            path.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-            measurement = score(path, controlled=self.original_limits is not None)
+                extra["calibration_motion"] = dict(xy_accel_mm_s2=CALIBRATION_LIMITS[0],
+                                                   accel_to_decel_mm_s2=CALIBRATION_LIMITS[1], smooth_time_s=smooth)
+            download_capture(self, filename, **extra)
+            measurement = score(self.folder / filename, controlled=self.original_limits is not None)
             rows.append(measurement)
             if measurement is None:
                 print(f"{k/1000:.3f}: insufficient pressure or motion coverage", flush=True)

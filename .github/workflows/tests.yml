@@ -1,0 +1,28 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Overlay archive matches the overlay folder
+        working-directory: K2-Stock-KAMP-F021
+        run: |
+          python -m unittest -v test_overlay
+          cd overlay && sha256sum -c ../overlay.sha256
+      - name: Companion and printer adapter
+        working-directory: K2-Stock-KAMP-F021/stock-pa-adapter
+        run: python -m unittest
+      - name: Orca plugin
+        working-directory: K2-Orca-CFS
+        run: python -m unittest

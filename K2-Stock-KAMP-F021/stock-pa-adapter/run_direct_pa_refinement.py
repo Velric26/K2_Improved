@@ -9,7 +9,8 @@ from pathlib import Path
 
 from analyze_sweep import score_edges
 from materials import DEFAULT_PA_CENTER, PA_CENTERS, lookup
-from run_short_pa_sweep import CALIBRATION_LIMITS, CALIBRATION_SMOOTH, CLOSE_SCORE, Sweep, limit_command, motion_limits
+from run_short_pa_sweep import (CALIBRATION_LIMITS, CALIBRATION_SMOOTH, CLOSE_SCORE, Sweep, download_capture,
+                                limit_command, motion_limits)
 
 
 COARSE_STEP = 50  # Ten-thousandths of a second.
@@ -134,8 +135,7 @@ def measure(sweep, flows, stamp, report, confirmation=None, update=print, diamet
                                f" MATERIAL={sweep.material} TEMPERATURE={sweep.temperature} DIAMETER={diameter:.8f}{flow_option}",
                                "G1 X115 F120", "M400", timeout=60)
                     filename = f"stock_pa_direct_{name}.json"
-                    data = sweep.read(f"/server/files/config/{filename}")
-                    (sweep.folder / filename).write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+                    data = download_capture(sweep, filename)
                     expected = data["filament_feed_mm_s"][1] * math.pi * (diameter / 2) ** 2
                     if not math.isclose(expected, flow, abs_tol=1e-7):
                         raise RuntimeError("The stroke used a different flow from the requested peak.")
@@ -171,6 +171,7 @@ def run(sweep, flows, stamp, report, confirmation=None):
             sweep.park_after_purge(sweep.status())
             if captures:
                 sweep.send(f"STOCK_PA_CAPTURE WINDOWS=4 NAME=direct_ref_handoff_{stamp}")
+                sweep.remove_capture(f"stock_pa_direct_ref_handoff_{stamp}.json")
         state = sweep.status()
         report["final_state"] = {"extruder_target": state["extruder"]["target"], "bed_target": state["heater_bed"]["target"],
                                  "pressure_advance": state["extruder"]["pressure_advance"],

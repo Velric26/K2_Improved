@@ -1,0 +1,160 @@
+{
+  "slot": "1D",
+  "material": "ABS",
+  "nozzle_mm": 0.6,
+  "temperature_c": 280,
+  "preset_mm3_s": 18.0,
+  "start_mm3_s": 15,
+  "planned_min_mm3_s": 8,
+  "planned_max_mm3_s": 40,
+  "tested_through_mm3_s": 39,
+  "algorithm": "servo_current_threshold",
+  "search": "adaptive",
+  "step_seconds": 16,
+  "measurement_seconds": 8,
+  "estimated_iq_per_mm3_s": 0.04,
+  "max_probes": 8,
+  "current_cutoff": 1.0,
+  "boundary_mm3_s": null,
+  "recommended_mm3_s": null,
+  "steps": [
+    {
+      "flow_mm3_s": 15,
+      "start_s": 0.0,
+      "end_s": 16.0,
+      "planner_gap_s": null,
+      "motion_verified": true,
+      "filament_commanded_mm": 99.78040513842909,
+      "motor_median_abs_iq": 0.2476278841495514,
+      "motor_peak_abs_iq": 0.45708876848220825,
+      "motor_samples": 64,
+      "settled_motor_samples": 31,
+      "motor_status": [
+        0
+      ],
+      "capture": "stock_pa_direct_maxflow_146b2e3b1aa5_1.json",
+      "motor_missed": 0
+    },
+    {
+      "flow_mm3_s": 33,
+      "start_s": 0.0,
+      "end_s": 16.0,
+      "planner_gap_s": null,
+      "motion_verified": true,
+      "filament_commanded_mm": 219.516891304544,
+      "motor_median_abs_iq": 0.5385491847991943,
+      "motor_peak_abs_iq": 0.74969881772995,
+      "motor_samples": 64,
+      "settled_motor_samples": 31,
+      "motor_status": [
+        0
+      ],
+      "capture": "stock_pa_direct_maxflow_146b2e3b1aa5_2.json",
+      "motor_missed": 0
+    },
+    {
+      "flow_mm3_s": 34,
+      "start_s": 0.0,
+      "end_s": 16.0,
+      "planner_gap_s": null,
+      "motion_verified": true,
+      "filament_commanded_mm": 226.1689183137726,
+      "motor_median_abs_iq": 0.519369900226593,
+      "motor_peak_abs_iq": 0.8088479042053223,
+      "motor_samples": 64,
+      "settled_motor_samples": 31,
+      "motor_status": [
+        0
+      ],
+      "capture": "stock_pa_direct_maxflow_146b2e3b1aa5_3.json",
+      "motor_missed": 0
+    },
+    {
+      "flow_mm3_s": 35,
+      "start_s": 0.0,
+      "end_s": 16.0,
+      "planner_gap_s": null,
+      "motion_verified": true,
+      "filament_commanded_mm": 232.8209453230012,
+      "motor_median_abs_iq": 0.5264988541603088,
+      "motor_peak_abs_iq": 0.8532952666282654,
+      "motor_samples": 64,
+      "settled_motor_samples": 31,
+      "motor_status": [
+        0
+      ],
+      "capture": "stock_pa_direct_maxflow_146b2e3b1aa5_4.json",
+      "motor_missed": 0
+    },
+    {
+      "flow_mm3_s": 36,
+      "start_s": 0.0,
+      "end_s": 16.0,
+      "planner_gap_s": null,
+      "motion_verified": true,
+      "filament_commanded_mm": 239.4729723322298,
+      "motor_median_abs_iq": 0.5798536539077759,
+      "motor_peak_abs_iq": 0.8607473373413086,
+      "motor_samples": 64,
+      "settled_motor_samples": 31,
+      "motor_status": [
+        0
+      ],
+      "capture": "stock_pa_direct_maxflow_146b2e3b1aa5_5.json",
+      "motor_missed": 0
+    },
+    {
+      "flow_mm3_s": 37,
+      "start_s": 0.0,
+      "end_s": 16.0,
+      "planner_gap_s": null,
+      "motion_verified": true,
+      "filament_commanded_mm": 246.12499934145842,
+      "motor_median_abs_iq": 0.7454677820205688,
+      "motor_peak_abs_iq": 0.8658421039581299,
+      "motor_samples": 64,
+      "settled_motor_samples": 31,
+      "motor_status": [
+        0
+      ],
+      "capture": "stock_pa_direct_maxflow_146b2e3b1aa5_6.json",
+      "motor_missed": 0
+    },
+    {
+      "flow_mm3_s": 38,
+      "start_s": 0.0,
+      "end_s": 16.0,
+      "planner_gap_s": null,
+      "motion_verified": true,
+      "filament_commanded_mm": 252.777026350687,
+      "motor_median_abs_iq": 0.6942017078399658,
+      "motor_peak_abs_iq": 0.9193028211593628,
+      "motor_samples": 64,
+      "settled_motor_samples": 31,
+      "motor_status": [
+        0
+      ],
+      "capture": "stock_pa_direct_maxflow_146b2e3b1aa5_7.json",
+      "motor_missed": 0
+    },
+    {
+      "flow_mm3_s": 39,
+      "start_s": 0.0,
+      "end_s": 16.0,
+      "planner_gap_s": null,
+      "motion_verified": true,
+      "filament_commanded_mm": 259.4290533599156,
+      "motor_median_abs_iq": 0.7882558703422546,
+      "motor_peak_abs_iq": 0.9190326929092407,
+      "motor_samples": 64,
+      "settled_motor_samples": 31,
+      "motor_status": [
+        0
+      ],
+      "capture": "stock_pa_direct_maxflow_146b2e3b1aa5_8.json",
+      "motor_missed": 0
+    }
+  ],
+  "capture": "maxflow_146b2e3b1aa5_summary.json",
+  "reason": "unbracketed_current"
+}

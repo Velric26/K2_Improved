@@ -8,12 +8,11 @@ the usual shape (PA, flow, acceleration).
 The printed-tower Adaptive PA this replaced is in commit 60261ab (run_adaptive_pa.py).
 """
 
-import json
 import math
 import statistics
 
 from analyze_sweep import score_edges
-from run_short_pa_sweep import CALIBRATION_LIMITS, CALIBRATION_SMOOTH, limit_command
+from run_short_pa_sweep import CALIBRATION_LIMITS, CALIBRATION_SMOOTH, download_capture, limit_command
 
 GROUP_SPAN = 2.5  # mm³/s. Flows this close share one search: the chute repeats to about ±0.006 PA.
 MIN_FLOW = 6.  # mm³/s. Lower peaks give too weak a pressure step to score.
@@ -277,9 +276,7 @@ def measure(sweep, conditions, stamp, report, request, update, peak_limit):
                    "G1 X115 F120", "M400", timeout=60)
         strokes += 1
         filename = f"stock_pa_direct_{name}.json"
-        data = sweep.read(f"/server/files/config/{filename}")
-        (sweep.folder / filename).write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-        result = score_edges(data)
+        result = score_edges(download_capture(sweep, filename))
         rise, fall = result["rise"], result["fall"]
         scores = [rise["rms"], fall["rms"]] if rise and fall else None
         search.captures.append({"pa": k / 10000, "repeat": repeat, "scores": scores, "flow": {"cruise_mm3_s": flow},

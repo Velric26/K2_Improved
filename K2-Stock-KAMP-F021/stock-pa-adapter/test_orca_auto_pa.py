@@ -13,7 +13,8 @@ from analyze_sweep import score, score_edges, signed_transition_balance
 from orca_auto_pa import CalibrationServer, Cancelled, check_request, prepare_slot, run_calibration
 from run_direct_pa_refinement import measure as measure_direct, rank as rank_direct
 from run_short_pa_sweep import (CALIBRATION_LIMITS, CALIBRATION_SMOOTH, MAX_CAPTURE_ATTEMPTS, MOTION,
-                                SENSOR, Sweep, combine_flows, extrusion_moves, limit_command, preset_flows)
+                                SENSOR, Sweep, combine_flows, download_capture, extrusion_moves, limit_command,
+                                preset_flows)
 
 
 PRINTER = "192.0.2.118"
@@ -48,7 +49,7 @@ class SweepTest(unittest.TestCase):
         filament_area = math.pi * (.875 ** 2)
         report = {"prime_mm_per_stroke": 3., "captures": []}
 
-        def read_capture(path):
+        def read_capture(path, **_):
             setting, stroke = Path(path).stem.rsplit("_", 2)[-2:]
             band = "LOWER" if stroke.startswith("L") else "PEAK"
             return {"setting": int(setting), "band": band, "timing": {},
@@ -83,7 +84,7 @@ class SweepTest(unittest.TestCase):
         report = {"prime_mm_per_stroke": 3., "captures": []}
         feed = flow / (math.pi * .875 ** 2)
 
-        def read_capture(path):
+        def read_capture(path, **_):
             setting = int(Path(path).stem.rsplit("_", 2)[-2])
             return {"setting": setting, "timing": {}, "filament_feed_mm_s": [0., feed]}
 
@@ -126,6 +127,30 @@ class SweepTest(unittest.TestCase):
         sweep.send.reset_mock()
         sweep.park_after_purge(parked)
         sweep.send.assert_not_called()
+
+    def test_captures_are_saved_on_the_pc_before_the_printer_copy_is_deleted(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sweep = Sweep(f"http://{PRINTER}:7125", Path(folder), "t", "D")
+            sweep.read = Mock(return_value={"samples": [1]})
+            saved = []
+            sweep.remove_capture = Mock(side_effect=lambda name: saved.append((Path(folder) / name).is_file()))
+            data = download_capture(sweep, "stock_pa_direct_x.json", feed=2)
+            sweep.read.assert_called_once_with("/server/files/config/stock_pa_direct_x.json", timeout=8)
+            self.assertEqual(json.loads((Path(folder) / "stock_pa_direct_x.json").read_text()), data)
+            self.assertEqual(data, {"samples": [1], "feed": 2})
+            self.assertEqual(saved, [True])
+
+    def test_removing_a_capture_deletes_it_through_moonraker_and_tolerates_errors(self):
+        sweep = Sweep(f"http://{PRINTER}:7125", CAPTURES, "t", "D")
+        with patch("run_short_pa_sweep.urlopen") as opened:
+            sweep.remove_capture("stock_pa_direct_x.json")
+            request = opened.call_args.args[0]
+            self.assertEqual((request.get_method(), request.full_url),
+                             ("DELETE", f"http://{PRINTER}:7125/server/files/config/stock_pa_direct_x.json"))
+            opened.side_effect = OSError("offline")
+            with patch("builtins.print") as printed:
+                sweep.remove_capture("stock_pa_direct_x.json")
+            self.assertIn("Could not delete", printed.call_args.args[0])
 
     def test_directional_scoring_keeps_valid_edges_and_rejects_gapped_edges(self):
         paths = sorted(CAPTURES.glob("stock_pa_petg_b_short161824_sweep_070_*.json"))

@@ -15,7 +15,8 @@ import time
 from pathlib import Path
 
 from analyze_sweep import score_edges
-from run_short_pa_sweep import CALIBRATION_LIMITS, CALIBRATION_SMOOTH, Sweep, limit_command, motion_limits
+from run_short_pa_sweep import (CALIBRATION_LIMITS, CALIBRATION_SMOOTH, Sweep, download_capture, limit_command,
+                                motion_limits)
 
 PAS = (350, 450, 550, 650, 750, 850)  # Ten-thousandths of a second.
 STEP = "step"  # The normal chute stroke: head accel 500, an almost instant flow change.
@@ -53,9 +54,7 @@ def stroke(sweep, condition, k, repeat, stamp, diameter, prime_mm, folder):
                f" MATERIAL={sweep.material} TEMPERATURE={sweep.temperature} DIAMETER={diameter:.8f}",
                limit_command(CALIBRATION_LIMITS), "G1 X115 F120", "M400", timeout=90)
     filename = f"stock_pa_direct_{name}.json"
-    data = sweep.read(f"/server/files/config/{filename}")
-    (folder / filename).write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-    result = score_edges(data)
+    result = score_edges(download_capture(sweep, filename, folder))
     edges = [result[edge]["rms"] if result[edge] else None for edge in ("rise", "fall")]
     return {"flow": condition["flow"], "print_accel": accel, "head_accel": head, "pa": k / 10000,
             "repeat": repeat, "file": filename, "rise": edges[0], "fall": edges[1],

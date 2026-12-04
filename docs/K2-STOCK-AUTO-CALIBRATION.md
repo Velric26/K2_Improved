@@ -23,7 +23,7 @@ Only **PETG** and **ABS** have settings measured on this K2. Blends (for example
 
 The Max Flow search still stops at the material’s own current cutoff, so the higher ceiling only allows more probes above it. Auto PA refines in 0.0025 and 0.0005 steps around the best first candidate. If a new material’s best PA sits at the edge of its first candidates, set a measured centre in [materials.py](../K2-Stock-KAMP-F021/stock-pa-adapter/materials.py). Adaptive PA starts each search at the preset PA and searches 0.0100–0.1500, so it needs nothing per material.
 
-If the companion is stopped, launch again with the same arguments and `-CompanionOnly`, then use **Refresh presets and slots** in Orca. The launcher stores new reports under `%LOCALAPPDATA%\K2AutoPA\reports`. [Plugin](../K2-Orca-CFS/k2_calibration_plugin.py) · [Companion](../K2-Stock-KAMP-F021/stock-pa-adapter/orca_auto_pa.py)
+If the companion is stopped, launch again with the same arguments and `-CompanionOnly`, then use **Refresh presets and slots** in Orca. The launcher stores new reports under `%LOCALAPPDATA%\K2AutoPA\reports`. The printer writes each capture to its config folder; the companion deletes it there once the copy is saved on the PC. Companions before December 4, 2026 left them on the printer: [`python clean_printer_captures.py --printer <ip>`](../K2-Stock-KAMP-F021/stock-pa-adapter/clean_printer_captures.py) copies any missing ones to `reports\printer-captures`, and the same command with `--delete` then removes them from the printer. [Plugin](../K2-Orca-CFS/k2_calibration_plugin.py) · [Companion](../K2-Stock-KAMP-F021/stock-pa-adapter/orca_auto_pa.py)
 
 ## Auto PA targets and scoring
 

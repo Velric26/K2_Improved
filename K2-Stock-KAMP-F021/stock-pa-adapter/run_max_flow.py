@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from flow_model import FlowModel, cutoff, fit_line
 from materials import MATERIAL_TYPES, family, lookup
+from run_short_pa_sweep import download_capture
 
 
 COMMAND = "STOCK_PA_DIRECT_CURRENT_FLOW"
@@ -183,8 +184,7 @@ class MaxFlowRun:
         self.started_capture = True
         sweep.send(f"{COMMAND} NAME={name} FLOW={flow} SLOT={sweep.slot} MATERIAL={sweep.material}"
                    f" TEMPERATURE={sweep.temperature} DIAMETER={self.diameter:.8f}", timeout=45)
-        data = sweep.read(f"/server/files/config/{filename}", timeout=15)
-        (sweep.folder / filename).write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        data = download_capture(sweep, filename, timeout=15)
         sweep.check_cancel()
         if data.get("mode") != "servo_current":
             raise UnusableCurrent(flow)

@@ -69,6 +69,7 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual((by["solid_infill"]["flow"], by["solid_infill"]["chute_flow"]), (25.19, 24.))
         self.assertEqual({flow for flow, _ in strokes}, set(report["flows"]))
         self.assertEqual(sweep.wipe.call_count, (len(strokes) - 1) // chute.STROKES_PER_WIPE)
+        self.assertEqual(sweep.remove_capture.call_count, len(strokes))
 
 
 class CompanionTest(unittest.TestCase):
@@ -111,6 +112,8 @@ class CompanionTest(unittest.TestCase):
             self.assertNotIn("M140 S0", sent)
             self.assertIn("SET_VELOCITY_LIMIT ACCEL=20000 ACCEL_TO_DECEL=10000", sent)
             sweep.park_after_purge.assert_called_once()
+            sweep.remove_capture.assert_called_once()
+            self.assertIn("handoff", sweep.remove_capture.call_args.args[0])
 
 
 class GridTest(unittest.TestCase):
