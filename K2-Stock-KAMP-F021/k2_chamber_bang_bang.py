@@ -6,6 +6,7 @@ import logging
 import math
 from pathlib import Path
 import re
+import subprocess
 
 
 MASTER_LOG = Path("/mnt/UDISK/creality/userdata/log/master-server.log")
@@ -13,6 +14,28 @@ JOB_START = re.compile(rb"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+\]"
                        rb"-\[INF\]-\[\d+\]-\[AppModeSdPrint\.c:\d+\] prin file name = (.+)$")
 JOB_MAX_AGE = 45
 PREHEAT_TIMEOUT = 20 * 60
+# Firmware whose master-server.log job lines match JOB_START. On any other firmware the early preheat
+# stays off until the user lists the version under allow_firmware.
+TESTED_FIRMWARE = ("1.1.8.3",)
+
+
+def firmware_version():
+    """The stock firmware version from the U-Boot environment, or None if it cannot be read."""
+    for command in ("/usr/sbin/fw_printenv", "fw_printenv"):
+        try:
+            reply = subprocess.run([command, "version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   universal_newlines=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        name, _, value = reply.strip().partition("=")
+        return value if name == "version" and value else None
+    return None
+
+
+def allowed_firmware(config, tested):
+    """The tested firmware versions plus any the user lists after passing the self-tests."""
+    extra = tuple(value.strip() for value in config.get("allow_firmware", "").split(",") if value.strip())
+    return tuple(tested) + extra
 
 
 def requested_preheat(log, gcode_root, bed, nozzle, now):
@@ -68,6 +91,8 @@ class ChamberBangBang:
         if not self.monitor_factory_chamber_fan and not self.external_ac_supply:
             raise config.error("Disabling the factory chamber fan monitor requires an external AC heater.")
         self.factory_fan_monitor_active = True
+        self.firmware = firmware_version()
+        self.log_format_known = self.firmware in allowed_firmware(config, TESTED_FIRMWARE)
         self.heating = False
         self.heater = None
         self.bed = None
@@ -101,7 +126,7 @@ class ChamberBangBang:
     def cmd_PREHEAT(self, gcmd):
         now = self.reactor.monotonic()
         bed = gcmd.get_float("BED", above=0.)
-        if (not self.external_ac_supply or self.heater.get_status(now)["target"]
+        if (not self.external_ac_supply or not self.log_format_known or self.heater.get_status(now)["target"]
                 or not math.isclose(self.bed.get_status(now)["target"], bed, abs_tol=.05)
                 or self.printer.lookup_object("virtual_sdcard").is_active()):
             return
@@ -153,7 +178,8 @@ class ChamberBangBang:
     def get_status(self, eventtime):
         return {
             "active": self.heater is not None,
-            "early_preheat_available": self.external_ac_supply,
+            "early_preheat_available": self.external_ac_supply and self.log_format_known,
+            "firmware": self.firmware,
             "bed_priority_enabled": not self.external_ac_supply,
             "factory_fan_monitor_active": self.factory_fan_monitor_active,
         }

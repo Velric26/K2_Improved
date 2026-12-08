@@ -5,7 +5,7 @@ from unittest.mock import patch
 import orca_auto_pa
 from calibrations import check_request
 from materials import CFS_MATERIALS, MATERIAL_TYPES, family
-from printer import ADAPTER_VERSION, Moonraker, Printer
+from printer import ADAPTER_VERSION, SENSOR, Moonraker, Printer
 from run_max_flow import probe_ceiling
 
 HOST = "http://192.0.2.10:7125"
@@ -14,15 +14,35 @@ HOST = "http://192.0.2.10:7125"
 def status(codes, adapter=ADAPTER_VERSION):
     letters = "ABCD"
     return {"result": {"status": {
-        "extruder": {"nozzle_diameter": 0.6}, "k2_stock_pa_capture": {"adapter_version": adapter},
+        "extruder": {"nozzle_diameter": 0.6}, SENSOR: {"filament_detected": False},
+        "filament_rack": {"material_type": "000001", "color_value": "026eeee", "remain_material_type": "000003",
+                          "remain_material_color": "072a530"},
+        "k2_stock_pa_capture": {"adapter_version": adapter, "firmware": "1.1.8.3", "firmware_tested": True},
         "box": {"state": "connect", "map": {f"T1{x}": f"T1{x}" for x in letters},
                 "T1": {"filament": "None", "material_type": list(codes),
                        "color_value": ["0ffa800", "072A530", "0ff37af", "-1"]}}}}}
 
 
-def slots(codes, adapter=ADAPTER_VERSION):
-    with patch.object(Moonraker, "read", return_value=status(codes, adapter)):
+def listed(answer):
+    with patch.object(Moonraker, "read", return_value=answer):
         return orca_auto_pa.calibration_setup(HOST)["slots"]
+
+
+def slots(codes, adapter=ADAPTER_VERSION):
+    """The CFS slots; the external spool always comes last."""
+    *cfs, external = listed(status(codes, adapter))
+    assert external["slot"] == "EXT"
+    return cfs
+
+
+def external_state(**rack):
+    """The K2 on Dec 6 2026, with a PLA external spool loaded from its screen."""
+    answer = status(("000003", "000003", "000003", "000001"))
+    state = answer["result"]["status"]
+    state[SENSOR]["filament_detected"] = True
+    state["filament_rack"].update(remain_material_type="000001", remain_material_color="026eeee")
+    state["filament_rack"].update(rack)
+    return answer
 
 
 class MaterialCodeTests(unittest.TestCase):
@@ -41,15 +61,38 @@ class MaterialCodeTests(unittest.TestCase):
             slots(("000003", "000003", "007001", "000004"), adapter=1)
 
     def test_unknown_or_remapped_slots_are_listed_as_unusable(self):
-        listed = slots(("000003", "000003", "009999", "000004"))
-        self.assertEqual([(s["slot"], s["material"], s["usable"]) for s in listed],
+        shown = slots(("000003", "000003", "009999", "000004"))
+        self.assertEqual([(s["slot"], s["material"], s["usable"]) for s in shown],
                          [("1A", "PETG", True), ("1B", "PETG", True), ("1C", None, False), ("1D", "ABS", True)])
-        self.assertIsNone(listed[2]["max_flow_ceiling_mm3_s"])
+        self.assertIsNone(shown[2]["max_flow_ceiling_mm3_s"])
         remapped = status(("000003", "000003", "000003", "000004"))
         remapped["result"]["status"]["box"]["map"]["T1D"] = "T1A"
-        with patch.object(Moonraker, "read", return_value=remapped):
-            listed = orca_auto_pa.calibration_setup(HOST)["slots"]
-        self.assertEqual((listed[3]["material"], listed[3]["usable"]), ("ABS", False))
+        shown = listed(remapped)
+        self.assertEqual((shown[3]["material"], shown[3]["usable"], shown[3]["note"]),
+                         ("ABS", False, "Mapped to another tool"))
+
+    def test_a_loaded_external_spool_can_be_chosen_and_blocks_the_cfs(self):
+        *cfs, external = listed(external_state())
+        self.assertEqual({key: external[key] for key in ("slot", "name", "material", "any_material", "loaded", "usable",
+                                                         "note", "color", "max_flow_ceiling_mm3_s")},
+                         {"slot": "EXT", "name": "External spool", "material": "PLA", "any_material": True, "loaded": True,
+                          "usable": True,
+                          "note": "", "color": "#26eeee", "max_flow_ceiling_mm3_s": 48})
+        self.assertEqual({(s["usable"], s["note"], s["any_material"]) for s in cfs},
+                         {(False, "Unload the external spool first", False)})
+        self.assertEqual(cfs[1]["name"], "CFS 1B")
+
+    def test_the_external_spool_only_needs_to_be_loaded(self):
+        external = listed(status(("000003",) * 4))[-1]
+        self.assertEqual((external["usable"], external["loaded"], external["note"]),
+                         (False, False, "Load it from the K2 screen"))
+        external = listed(external_state(material_type="-1", remain_material_type="-1"))[-1]
+        self.assertEqual((external["usable"], external["material"], external["note"]), (True, None, ""))
+
+    def test_the_external_spool_works_without_a_cfs(self):
+        answer = external_state()
+        answer["result"]["status"]["box"] = {"state": "disconnect", "map": {}, "T1": {"filament": "None"}}
+        self.assertEqual([(s["slot"], s["usable"]) for s in listed(answer)], [("EXT", True)])
 
     def test_pla_and_blends_are_listed_by_type_with_their_ceilings(self):
         self.assertEqual([(s["slot"], s["material"], s["max_flow_ceiling_mm3_s"])

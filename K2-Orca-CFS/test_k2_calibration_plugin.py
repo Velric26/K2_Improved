@@ -14,9 +14,9 @@ sys.modules.setdefault("orca", orca)
 import k2_calibration_plugin as plugin  # noqa: E402
 
 EDITED = types.SimpleNamespace(name="another preset", is_dirty=False)
-LOOPS = {"outer_wall": {"flow": 25., "speed": 200., "acceleration": 5000.},
-         "inner_wall": {"flow": 40., "speed": 300., "acceleration": 5000.}}
-SLOT = {"slot": "1C", "material": "ABS", "usable": True, "max_flow_ceiling_mm3_s": 48}
+PROCESS = {"layer_height": "0.2", "outer_wall_speed": "200"}
+SLOT = {"slot": "1C", "name": "CFS 1C", "material": "ABS", "usable": True, "note": "", "max_flow_ceiling_mm3_s": 48}
+EXTERNAL = {**SLOT, "slot": "EXT", "name": "External spool", "any_material": True}
 
 
 class Preset:
@@ -83,15 +83,17 @@ class ColorTest(unittest.TestCase):
 class RequestTest(unittest.TestCase):
     def test_auto_pa_accepts_a_preset_with_an_adaptive_model(self):
         profile = plugin.calibration_profile(Preset(adaptive_pressure_advance=["1"]), EDITED)
-        payload = plugin.request_for("pressure_advance", profile, SLOT, "192.0.2.10", .6, 20., 0.)
-        self.assertEqual((payload["kind"], payload["max_flow_mm3_s"], payload["pa_seed"]), ("pressure_advance", 20., .045))
+        payload = plugin.request_for("pressure_advance", profile, SLOT, "192.0.2.10", .6, PROCESS)
+        self.assertEqual((payload["kind"], payload["max_flow_mm3_s"], payload["pa_seed"], payload["process"]),
+                         ("pressure_advance", 48., .045, PROCESS))
         self.assertNotIn("reader", payload)
 
-    def test_max_flow_then_adaptive_pa_sends_loops_and_seed(self):
+    def test_max_flow_then_adaptive_pa_sends_the_raw_settings_and_seed(self):
         profile = plugin.calibration_profile(Preset(), EDITED)
-        payload = plugin.request_for("flow_then_pa", profile, SLOT, "192.0.2.10", .6, 0., 0., loops=LOOPS)
+        payload = plugin.request_for("flow_then_pa", profile, SLOT, "192.0.2.10", .6, PROCESS)
         self.assertEqual((payload["kind"], payload["temperature_c"], payload["pa_seed"]), ("flow_then_pa", 250, .045))
-        self.assertEqual(payload["loops"], LOOPS)
+        self.assertEqual((payload["process"], payload["max_flow_mm3_s"]), (PROCESS, 48.))
+        self.assertNotIn("process", plugin.request_for("max_flow", profile, SLOT, "192.0.2.10", .6, PROCESS))
 
     def test_chute_points_report_their_chute_flow(self):
         points = [{"feature": f, "acceleration": 5000, "flow": flow, "pa": .065, "selected_scores": [.04, .04],
@@ -102,18 +104,31 @@ class RequestTest(unittest.TestCase):
 
     def test_an_unusable_or_different_slot_is_refused(self):
         profile = plugin.calibration_profile(Preset(), EDITED)
-        for slot, message in (({**SLOT, "usable": False}, "cannot feed"), ({**SLOT, "material": "PETG"}, "match")):
+        for slot, message in (({**EXTERNAL, "usable": False, "note": "Load it from the K2 screen"},
+                               "External spool cannot be used now. Load it from the K2 screen"),
+                              ({**SLOT, "material": "PETG"}, "match")):
             with self.subTest(slot=slot), self.assertRaisesRegex(ValueError, message):
-                plugin.request_for("pressure_advance", profile, slot, "192.0.2.10", .6, 20., 0.)
+                plugin.request_for("pressure_advance", profile, slot, "192.0.2.10", .6, PROCESS)
+
+    def test_the_external_spool_is_sent_like_a_slot(self):
+        profile = plugin.calibration_profile(Preset(), EDITED)
+        payload = plugin.request_for("pressure_advance", profile, EXTERNAL, "192.0.2.10", .6, PROCESS)
+        self.assertEqual((payload["slot"], payload["material"]), ("EXT", "ABS"))
+        self.assertEqual(plugin.material_warning(profile, EXTERNAL), "")
+
+    def test_the_external_spool_fits_every_preset_with_a_warning(self):
+        profile = plugin.calibration_profile(Preset(), EDITED)
+        for label, text in (("PLA", "set as PLA, and this preset is ABS"), (None, "set without a material")):
+            slot = {**EXTERNAL, "material": label}
+            payload = plugin.request_for("pressure_advance", profile, slot, "192.0.2.10", .6, PROCESS)
+            self.assertEqual(payload["material"], "ABS")
+            self.assertIn(text, plugin.material_warning(profile, slot))
+            self.assertIn("250 °C", plugin.material_warning(profile, slot))
+        self.assertIn("s.any_material || s.material === preset.material", plugin.PAGE)
 
     def test_the_page_lists_every_slot_and_disables_those_that_do_not_fit(self):
         self.assertIn("for (const s of state.slots)", plugin.PAGE)
         self.assertIn("option.disabled = !fits(s, preset)", plugin.PAGE)
-
-    def test_auto_pa_uses_the_slot_flow_limit(self):
-        profile = plugin.calibration_profile(Preset(filament_max_volumetric_speed=["60"]), EDITED)
-        with self.assertRaisesRegex(ValueError, "up to 48"):
-            plugin.request_for("pressure_advance", profile, SLOT, "192.0.2.10", .6, 60., 0.)
 
 
 class DescribeTest(unittest.TestCase):
@@ -140,10 +155,11 @@ class DescribeTest(unittest.TestCase):
         self.assertEqual(list(changes), ["filament_max_volumetric_speed"])
 
     def test_auto_pa_reports_its_pa_scores_report_and_a_limit(self):
-        result = {"candidate": .15, "selected_scores": [.04, .05], "capped": True, "report_file": "r.json"}
+        result = {"candidate": .15, "selected_scores": [.04, .05], "capped": True, "report_file": "r.json",
+                  "outer_wall_flow_mm3_s": 20.}
         text, changes = plugin.describe_result("pressure_advance", result, {"max_flow_mm3_s": 20.})
         self.assertEqual(changes, {"pressure_advance": "0.15", "enable_pressure_advance": "1"})
-        for line in ("Pressure advance: 0.1500", "speedup 0.0400, slowdown 0.0500", "PA LIMIT REACHED",
+        for line in ("Outer-wall PA target: 20 mm³/s.", "Pressure advance: 0.1500", "speedup 0.0400, slowdown 0.0500", "PA LIMIT REACHED",
                      "PA report: r.json"):
             self.assertIn(line, text)
 
@@ -251,36 +267,18 @@ class Bundle:
         return self.values.get(key)
 
 
-class FeatureLoopTest(unittest.TestCase):
-    def test_loops_use_the_real_feature_settings(self):
-        loops, notes = plugin.feature_loops(Bundle(), .6, 23.)
-        self.assertEqual(set(loops), {"outer_wall", "inner_wall", "slowed_outer_wall", "sparse_infill", "solid_infill"})
-        self.assertAlmostEqual(loops["outer_wall"]["flow"], 16.6686, places=3)
-        self.assertEqual((loops["inner_wall"]["flow"], loops["solid_infill"]["flow"]), (23., 23.))
-        self.assertAlmostEqual(loops["slowed_outer_wall"]["speed"], 50.)
-        self.assertAlmostEqual(loops["sparse_infill"]["flow"], 20.0023, places=3)
-        self.assertEqual(loops["sparse_infill"]["acceleration"], 12000.)
-        self.assertEqual(loops["outer_wall"]["acceleration"], 5000.)
-        self.assertEqual(notes, [])
+class SettingsTest(unittest.TestCase):
+    def test_the_raw_process_settings_are_sent_as_orca_stores_them(self):
+        settings = plugin.process_settings(Bundle(layer_height=["0.3"], gap_infill_speed=None))
+        self.assertEqual(set(settings), set(plugin.PROCESS_KEYS))
+        self.assertEqual((settings["layer_height"], settings["small_perimeter_speed"], settings["gap_infill_speed"]),
+                         ("0.3", "50%", None))
 
-    def test_an_acceleration_with_one_flow_is_left_out(self):
-        loops, notes = plugin.feature_loops(Bundle(sparse_infill_speed="150"), .6, 23.)
-        self.assertNotIn("sparse_infill", loops)
-        self.assertNotIn("solid_infill", loops)
-        self.assertIn("Orca ignores", notes[-1])
-
-    def test_capped_infill_keeps_one_loop_and_pairs_with_gap_fill(self):
-        # A 19 mm³/s filament caps sparse and solid infill to one flow; gap fill gives 12,000 mm/s² its second flow.
-        loops, notes = plugin.feature_loops(Bundle(gap_infill_speed="50"), .6, 19.)
-        self.assertEqual({f for f, v in loops.items() if v["acceleration"] == 12000.}, {"sparse_infill", "gap_fill"})
-        self.assertEqual(loops["sparse_infill"]["flow"], 19.)
-        self.assertAlmostEqual(loops["gap_fill"]["flow"], 8.3343, places=3)
-        self.assertIn("same flow and acceleration", notes[0])
-
-    def test_gap_fill_is_left_out_when_its_acceleration_already_has_two_flows(self):
-        loops, _ = plugin.feature_loops(Bundle(gap_infill_speed="150"), .6, 23.)
-        self.assertNotIn("gap_fill", loops)
-        self.assertEqual({f for f, v in loops.items() if v["acceleration"] == 12000.}, {"sparse_infill", "solid_infill"})
+    def test_plugin_and_companion_read_the_same_settings(self):
+        source = Path(__file__).resolve().parents[1] / "K2-Stock-KAMP-F021/stock-pa-adapter/features.py"
+        text = source.read_text(encoding="utf-8")
+        for key in plugin.PROCESS_KEYS:
+            self.assertIn(f'"{key}"', text)
 
     def test_retraction_follows_the_printer_unless_the_filament_overrides(self):
         self.assertEqual(plugin.filament_retraction(Bundle(), Preset(**PETG)),

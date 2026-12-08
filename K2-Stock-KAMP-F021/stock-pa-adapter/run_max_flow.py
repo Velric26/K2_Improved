@@ -5,6 +5,7 @@ import statistics
 
 from flow_model import FlowModel, cutoff, fit_line
 from materials import MATERIAL_TYPES, family, lookup
+from printer import SLOTS
 
 
 COMMAND = "STOCK_PA_DIRECT_CURRENT_FLOW"
@@ -24,8 +25,8 @@ MIN_FIT_SPREAD = 5
 MODEL_FILE = "flow_model.json"
 
 def probe_ceiling(slot, material, nozzle_mm=.4):
-    if slot not in ("A", "B", "C", "D") or material not in MATERIAL_TYPES:
-        raise ValueError("Auto Max Flow needs a CFS material in unit 1.")
+    if slot not in SLOTS.values() or material not in MATERIAL_TYPES:
+        raise ValueError("Auto Max Flow needs a spool with a CFS material type.")
     ceilings = lookup(CEILINGS, material, DEFAULT_CEILINGS)
     return ceilings.get(nozzle_mm, DEFAULT_CEILINGS[.4]) + (family(material) == "PETG" and slot == "C")
 

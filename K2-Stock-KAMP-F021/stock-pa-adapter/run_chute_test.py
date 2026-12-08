@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 
 from materials import MATERIAL_TYPES
-from printer import Moonraker, Printer
+from printer import SLOTS, Moonraker, Printer
 from run_max_flow import check_extrusion_limits
 from session import ChuteSession
 
@@ -39,7 +39,7 @@ def run(printer, flow, seconds, pulls, log=print):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True, help="Moonraker URL for the stock K2.")
-    parser.add_argument("--slot", choices="ABCD", default="A")
+    parser.add_argument("--slot", choices=sorted(SLOTS.values()), default="A")
     parser.add_argument("--material", choices=sorted(MATERIAL_TYPES), default="PETG")
     parser.add_argument("--temperature", type=int, required=True)
     parser.add_argument("--flow", type=float, default=25., help="mm³/s")

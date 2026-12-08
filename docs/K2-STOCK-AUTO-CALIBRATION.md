@@ -5,10 +5,18 @@
 ## Run a calibration in Orca
 
 1. Start the [Windows launcher](../K2-Orca-CFS/Start-K2-AutoPA-Orca.cmd) with the printer address and official Orca executable as described in the [setup instructions](../README.md#set-up-the-orca-companion). It starts the PC companion on `127.0.0.1:8766`. Activate **K2 Calibration** in Orca’s Plugins window on first use.
-2. Press **Space** and open **Auto Calibrations**. The list shows saved user filament presets that Orca marks compatible with the active printer and nozzle. After changing the nozzle in Orca, use **Refresh presets and slots** and choose a preset and its matching CFS slot. Keep the purge chute clear and supervise the calibration. Every calibration runs in the purge chute, so the plate can stay as it is.
+2. Press **Space** and open **Auto Calibrations**. The list shows saved user filament presets that Orca marks compatible with the active printer and nozzle. After changing the nozzle in Orca, use **Refresh presets and spools** and choose a preset and its matching spool: a CFS slot or the [external spool](#external-spool). Keep the purge chute clear and supervise the calibration. Every calibration runs in the purge chute, so the plate can stay as it is.
 3. Review the result and choose **Apply to filament preset**. If Orca requests it, assign that preset to the plate first. Save it in Orca to retain the result and re-slice to use it.
 
-Auto Calibrations reads the active Orca printer preset and requires the K2 to report the same nozzle diameter. It accepts **0.4 mm** and **0.6 mm** with CFS unit 1. Reports record the diameter used. The companion uses the stock CFS load, wipe, and purge routines. After a reboot or Klipper restart, the first stock homing often reports `key22`: the sensorless Y homing finds the stop at full speed, then misses the slower second touch. The companion retries `G28` once in that case. If homing still fails, home from the touchscreen.
+Auto Calibrations reads the active Orca printer preset and requires the K2 to report the same nozzle diameter. It accepts **0.4 mm** and **0.6 mm** with CFS unit 1 or the external spool. Reports record the diameter used. The companion uses the stock CFS load, wipe, and purge routines. After a reboot or Klipper restart, the first stock homing often reports `key22`: the sensorless Y homing finds the stop at full speed, then misses the slower second touch. The companion retries `G28` once in that case. If homing still fails, home from the touchscreen.
+
+### External spool
+
+Load the external spool by hand from the K2 screen, then refresh in Orca. It appears as **External spool** next to the CFS slots, with the type and colour set on the K2. That type is only a label, so the spool works with any filament preset: the preset sets the temperature and material, and the confirmation warns when the K2's label differs. The companion never loads or unloads it: it heats, wipes and extrudes from what is already loaded, with or without a CFS connected.
+
+The K2 reports no "external spool loaded" flag. The companion takes it as loaded when the nozzle sensor sees filament, no CFS slot is feeding, and the material the K2 recorded as left in the nozzle is the external spool's, or no CFS slot's. The stock load from the K2 screen records that, and the label can be corrected afterwards.
+
+While the external spool is loaded, the CFS slots are greyed out: the stock recovery for a strand the CFS does not know would cut it and rewind it into the CFS. Unload the external spool from the K2 screen first.
 
 ### Materials
 
@@ -22,7 +30,7 @@ Only the Max Flow probe ceiling depends on the material. **PETG** and **ABS** ar
 
 The Max Flow search still stops at the material’s own current cutoff, so the higher ceiling only allows more probes above it. The same ceiling caps the chute flows of Auto PA and Adaptive PA. Both PA calibrations start at the filament preset’s PA and search 0.0100–0.1500, so they need nothing per material.
 
-If the companion is stopped, launch again with the same arguments and `-CompanionOnly`, then use **Refresh presets and slots** in Orca. The launcher also replaces an idle companion that still runs older code. The launcher stores new reports under `%LOCALAPPDATA%\K2AutoPA\reports`, one `<material>_<slot>_<time>_<calibration>_summary.json` per run. The printer writes each capture to its config folder; the companion deletes it there once the copy is saved on the PC. Companions before December 4, 2026 left them on the printer: [`python clean_printer_captures.py --printer <ip>`](../K2-Stock-KAMP-F021/stock-pa-adapter/clean_printer_captures.py) copies any missing ones to `reports\printer-captures`, and the same command with `--delete` then removes them from the printer. [Plugin](../K2-Orca-CFS/k2_calibration_plugin.py) · [Companion](../K2-Stock-KAMP-F021/stock-pa-adapter/orca_auto_pa.py)
+If the companion is stopped, launch again with the same arguments and `-CompanionOnly`, then use **Refresh presets and spools** in Orca. The launcher also replaces an idle companion that still runs older code. The launcher stores new reports under `%LOCALAPPDATA%\K2AutoPA\reports`, one `<material>_<slot>_<time>_<calibration>_summary.json` per run. The printer writes each capture to its config folder; the companion deletes it there once the copy is saved on the PC. Companions before December 4, 2026 left them on the printer: [`python clean_printer_captures.py --printer <ip>`](../K2-Stock-KAMP-F021/stock-pa-adapter/clean_printer_captures.py) copies any missing ones to `reports\printer-captures`, and the same command with `--delete` then removes them from the printer. [Plugin](../K2-Orca-CFS/k2_calibration_plugin.py) · [Companion](../K2-Stock-KAMP-F021/stock-pa-adapter/orca_auto_pa.py)
 
 ## Auto PA
 
@@ -32,7 +40,7 @@ If the companion is stopped, launch again with the same arguments and `-Companio
 
 The continuous pressure reader timestamps samples on the MCU motion clock. [Search](../K2-Stock-KAMP-F021/stock-pa-adapter/chute_pa.py) · [Scoring](../K2-Stock-KAMP-F021/stock-pa-adapter/scoring.py) · [Printer-side reader](../K2-Stock-KAMP-F021/stock-pa-adapter/k2_stock_pa_direct.py)
 
-Every calibration shares one setup and cleanup ([session.py](../K2-Stock-KAMP-F021/stock-pa-adapter/session.py)). Before heating, it checks that the K2 is idle with the heaters off, the nozzle size, the adapter version, the CFS slot, and that every planned stroke fits the printer’s extrusion limits. Afterwards it retracts while the nozzle is still hot, shuts off the hotend, restores the previous PA, smooth time and motion limits and checks them, parks clear of the purge chute, and checks the stock pressure reader.
+Every calibration shares one setup and cleanup ([session.py](../K2-Stock-KAMP-F021/stock-pa-adapter/session.py)). Before heating, it checks that the K2 is idle with the heaters off, the nozzle size, the adapter version, the spool, and that every planned stroke fits the printer’s extrusion limits. Afterwards it retracts while the nozzle is still hot, shuts off the hotend, restores the previous PA, smooth time and motion limits and checks them, parks clear of the purge chute, and checks the stock pressure reader.
 
 ### Earlier two-flow PA reference runs
 
@@ -81,6 +89,28 @@ The recommendation is the measured upper step with median absolute servo current
 | Nov 20, 0.6 mm ABS 1D at 280 °C, [first run](../K2-Stock-KAMP-F021/stock-pa-adapter/maxflow_146b2e3b1aa5_summary.json) | 15 and 33–39 tested | 0.248 at 15, 0.788 at 39 | No cutoff in the sampled range |
 | Nov 19, PETG 1A at 240 °C, [16-second continuous sweep](../K2-Stock-KAMP-F021/stock-pa-adapter/petg_a_map16_144546_summary.json) | 21 → 22 | 0.967 → 1.016 | 24 mm³/s |
 
-## Restore the adapter
+## Install or update the printer adapter
 
-Back up the current stock config and files. Copy `k2_stock_pa_capture.py`, `k2_stock_pa_direct.py`, and `k2_stock_pa_zip.py` from the [adapter directory](../K2-Stock-KAMP-F021/stock-pa-adapter/) to `/usr/share/klipper/klippy/extras/`. Merge the `[k2_stock_pa_capture]` section from the [saved adapter config](../K2-Stock-KAMP-F021/stock-pa-adapter/printer.with-timestamp-adapter.cfg) into the new stock config. Power-cycle the printer while idle: a Klipper `RESTART` keeps the old Python code loaded. Then confirm Moonraker reports `adapter_version` in the `k2_stock_pa_capture` object, equal to `ADAPTER_VERSION` in `k2_stock_pa_capture.py`. The companion refuses every calibration with any other version, and Orca shows the mismatch when it reads the slots. Keep the linked JSON reports and raw captures for comparisons.
+The printer adapter is the three `k2_stock_pa_*.py` extras in the [adapter directory](../K2-Stock-KAMP-F021/stock-pa-adapter/). Copy them and [install_adapter.py](../K2-Stock-KAMP-F021/stock-pa-adapter/install_adapter.py) from the same repository version to a folder on the printer, then run it over SSH:
+
+```sh
+python3 /mnt/UDISK/k2-pa-adapter/install_adapter.py
+```
+
+The installer changes nothing unless the printer is idle with every heater target at zero, the copied files are a released version, and each installed file is missing, already current or a released version. It then:
+
+- backs up what it replaces to `/mnt/UDISK/k2-before-pa-adapter-<time>`,
+- installs the extras and compiles them with Klipper's Python,
+- adds `[k2_stock_pa_capture]` to `printer.cfg` before the `SAVE_CONFIG` block when it is missing,
+- removes `adaptive_pa_motion.py`, the module of the removed printed-tower Adaptive PA.
+
+Power-cycle the printer while idle afterwards: a Klipper `RESTART` keeps the old Python code loaded. Moonraker then reports `adapter_version` in the `k2_stock_pa_capture` object. The companion refuses every calibration with another version than its own, and Orca shows the mismatch when it reads the slots. To roll back, copy the backed-up files over the installed ones and power-cycle again.
+
+### Firmware check
+
+The extras use private Klipper and Creality internals, so they were tested on one stock firmware: **1.1.8.3**. They read the running version with `fw_printenv version` and report it as `firmware` and `firmware_tested`. On any other firmware, `STOCK_PA_DIRECT_STROKE` and `STOCK_PA_DIRECT_CURRENT_FLOW` refuse to extrude and the companion explains why. The read-only self-tests still run: if `STOCK_PA_DIRECT_TEST` and `STOCK_PA_DIRECT_MOTOR_TEST` both pass on the new firmware, allow it in `printer.cfg` and power-cycle:
+
+```ini
+[k2_stock_pa_capture]
+allow_firmware: 1.1.9.0
+```

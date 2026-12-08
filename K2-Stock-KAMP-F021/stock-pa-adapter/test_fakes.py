@@ -9,6 +9,7 @@ from printer import ADAPTER_VERSION, SENSOR
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 CODES = {"A": "000003", "B": "000003", "C": "007001", "D": "000004"}  # PETG, PETG, ABS, ABS
+COLORS = {"A": "0ffa800", "B": "072a530", "C": "0ff37af", "D": "09ea7ae"}
 EXTRUDER = {"filament_diameter": 1.75, "max_extrude_only_velocity": 212.86, "max_extrude_only_distance": 1000,
             "max_extrude_cross_section": 100}
 
@@ -21,12 +22,17 @@ def number(line, key):
 class FakeMoonraker:
     """An idle K2, homed over the purge chute, with filament loaded from slot B and the heaters off.
 
+    loaded is a CFS slot letter, "EXT" for the external spool (PLA), or None for an empty nozzle.
+
     capture(filename, state) supplies the data of each capture the code downloads.
     """
 
     host = "http://192.0.2.118:7125"
 
     def __init__(self, loaded="B", nozzle_mm=.4):
+        cfs = loaded if loaded in CODES else "None"
+        rack = ("000001", "026eeee")
+        remain = rack if loaded == "EXT" else (CODES.get(loaded, "000003"), COLORS.get(loaded, "072a530"))
         self.state = {
             "print_stats": {"state": "standby"}, "virtual_sdcard": {"is_active": False},
             "pause_resume": {"is_paused": False}, "webhooks": {"state": "ready"},
@@ -36,8 +42,12 @@ class FakeMoonraker:
                          "smooth_time": .04, "can_extrude": False},
             "heater_bed": {"target": 0}, SENSOR: {"filament_detected": loaded is not None},
             "box": {"state": "connect", "enable": 1, "filament": 1, "map": {f"T1{x}": f"T1{x}" for x in "ABCD"},
-                    "T1": {"filament": loaded or "None", "material_type": [CODES[x] for x in "ABCD"]}},
-            "k2_stock_pa_capture": {"adapter_version": ADAPTER_VERSION},
+                    "T1": {"filament": cfs, "material_type": [CODES[x] for x in "ABCD"],
+                           "color_value": [COLORS[x] for x in "ABCD"]}},
+            "filament_rack": {"vender": "-1", "material_type": rack[0], "color_value": rack[1],
+                              "remain_material_type": remain[0], "remain_material_color": remain[1]},
+            "k2_stock_pa_capture": {"adapter_version": ADAPTER_VERSION, "firmware": "1.1.8.3",
+                                    "firmware_tested": True},
         }
         self.extruder = dict(EXTRUDER)
         self.sent = []

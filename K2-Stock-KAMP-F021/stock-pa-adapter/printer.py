@@ -1,4 +1,8 @@
-"""The stock K2 through Moonraker: one HTTP client, and the checks and stock moves for one CFS slot."""
+"""The stock K2 through Moonraker: one HTTP client, and the checks and stock moves for one spool.
+
+The spool is a slot of CFS unit 1 or the external spool. The CFS slots load and unload themselves with
+the stock routines. The external spool is loaded by hand from the K2 screen and only used here.
+"""
 
 import json
 import math
@@ -12,13 +16,15 @@ STATE = (
     "&pause_resume=is_paused&webhooks=state&toolhead=homed_axes,position,axis_maximum,max_accel,max_accel_to_decel"
     "&extruder=temperature,target,nozzle_diameter,pressure_advance,smooth_time,can_extrude&heater_bed=target"
     "&filament_switch_sensor%20filament_sensor=filament_detected"
-    "&box=state,enable,filament,map,T1&k2_stock_pa_capture"
+    "&box=state,enable,filament,map,T1,T2,T3,T4&filament_rack&k2_stock_pa_capture"
 )
 SENSOR = "filament_switch_sensor filament_sensor"
 # The printer extras version this code drives; k2_stock_pa_capture.py reports its own in get_status().
-ADAPTER_VERSION = 2
+ADAPTER_VERSION = 4
 CALIBRATION_LIMITS = (500., 100.)  # Head acceleration and accel-to-decel for chute strokes, mm/s².
 CALIBRATION_SMOOTH = .040
+EXTERNAL = "EXT"
+SLOTS = {"1A": "A", "1B": "B", "1C": "C", "1D": "D", EXTERNAL: EXTERNAL}  # Orca's address: the adapter's SLOT.
 PURGE_POSITION = (115., 291.5)
 WIPE = ("BOX_NOZZLE_CLEAN", "BOX_GO_TO_EXTRUDE_POS")
 
@@ -28,6 +34,37 @@ def idle(state):
             and not state["virtual_sdcard"]["is_active"]
             and not state["pause_resume"]["is_paused"]
             and state["webhooks"]["state"] == "ready")
+
+
+def slot_address(slot):
+    return slot if slot == EXTERNAL else f"1{slot}"
+
+
+def slot_name(slot):
+    return "External spool" if slot == EXTERNAL else f"CFS {slot_address(slot)}"
+
+
+def external_loaded(state):
+    """Whether the strand in the nozzle comes from the external spool.
+
+    The K2 has no flag for it. Filament is at the nozzle, no CFS slot is feeding, and the material the K2
+    recorded as left in the nozzle is the external spool's, or at least no CFS slot's: the spool's type and
+    colour are typed on the K2 screen and may be edited after loading. A CFS strand the printer lost track
+    of in a restart keeps its own slot's type and colour.
+    """
+    rack, box = state.get("filament_rack"), state["box"]
+    units = [box.get(unit) or {} for unit in ("T1", "T2", "T3", "T4")]
+    if (not rack or state[SENSOR]["filament_detected"] is not True
+            or any(unit.get("filament") not in (None, "None") for unit in units)):
+        return False
+
+    def material(kind, color):
+        return kind, str(color).lower()
+
+    strand = material(rack.get("remain_material_type"), rack.get("remain_material_color"))
+    cfs = {material(*pair) for unit in units
+           for pair in zip(unit.get("material_type") or (), unit.get("color_value") or ())}
+    return strand == material(rack.get("material_type"), rack.get("color_value")) or strand not in cfs
 
 
 def motion_limits(state):
@@ -41,11 +78,16 @@ def limit_command(limits):
 
 
 def require_adapter(status):
-    """Stop unless the printer runs the extras version this companion was written for."""
-    installed = (status.get("k2_stock_pa_capture") or {}).get("adapter_version", 0)
+    """Stop unless the printer runs the extras version this companion was written for, on tested firmware."""
+    adapter = status.get("k2_stock_pa_capture") or {}
+    installed = adapter.get("adapter_version", 0)
     if installed != ADAPTER_VERSION:
         raise RuntimeError(f"The printer adapter is version {installed}, but this companion needs version "
-                           f"{ADAPTER_VERSION}. Copy the stock-pa-adapter extras to the printer and power-cycle it.")
+                           f"{ADAPTER_VERSION}. Run install_adapter.py on the printer and power-cycle it.")
+    if not adapter.get("firmware_tested"):
+        raise RuntimeError(f"The printer adapter has not been tested on firmware {adapter.get('firmware')}. "
+                           "Run STOCK_PA_DIRECT_TEST and STOCK_PA_DIRECT_MOTOR_TEST in the printer console; if both "
+                           "pass, add allow_firmware to [k2_stock_pa_capture] and power-cycle the printer.")
 
 
 def require_nozzle(status, expected):
@@ -94,7 +136,7 @@ class Moonraker:
 
 
 class Printer:
-    """One CFS slot being calibrated: its stock moves, and the checks before each one."""
+    """One spool being calibrated: its stock moves, and the checks before each one."""
 
     def __init__(self, moonraker, slot, material, temperature, folder, check_cancel=lambda: None):
         self.moonraker = moonraker
@@ -103,7 +145,7 @@ class Printer:
         self.temperature = temperature
         self.folder = folder
         self.check_cancel = check_cancel
-        self.material_code = None  # The slot's CFS code, read by check_slot.
+        self.material_code = None  # The spool's material code on the K2, read by check_slot.
 
     def read(self, route, body=None, timeout=8):
         return self.moonraker.read(route, body, timeout)
@@ -130,6 +172,17 @@ class Printer:
             raise RuntimeError("The homed nozzle must be at the verified stock purge position.")
 
     def check_slot(self, state):
+        """The selected spool can be used: a CFS slot with the right material, or a loaded external spool."""
+        if self.slot == EXTERNAL:
+            # Its type on the K2 is a label the user typed, so the Orca preset decides; Orca shows any difference.
+            if not external_loaded(state):
+                raise RuntimeError("Load the external spool from the K2 screen first.")
+            self.material_code = state["filament_rack"].get("material_type")
+            return
+        if external_loaded(state):
+            # The stock recovery for an unknown strand would cut it and rewind it into the CFS.
+            raise RuntimeError("The external spool is loaded, or other filament the CFS does not know. Unload it from "
+                               "the K2 screen before using a CFS slot.")
         box = state["box"]
         address = f"T1{self.slot}"
         code = box["T1"]["material_type"]["ABCD".index(self.slot)]
@@ -139,6 +192,8 @@ class Printer:
 
     def check_filament(self, state):
         self.check_slot(state)
+        if self.slot == EXTERNAL:
+            return  # check_slot requires it loaded.
         if not state[SENSOR]["filament_detected"] or state["box"]["T1"]["filament"] != self.slot:
             raise RuntimeError(f"Expected filament already loaded from slot 1{self.slot}.")
 
@@ -175,8 +230,15 @@ class Printer:
             self.send("G28", "M400", timeout=150)
 
     def prepare_slot(self, state, recover_unassigned=True):
-        """Home, load this slot's filament with the stock CFS routine, then wipe at temperature."""
+        """Home, load a CFS slot with the stock routine, then wipe at temperature."""
         self.check_slot(state)
+        if self.slot == EXTERNAL:
+            if state["toolhead"]["homed_axes"] != "xyz":
+                self.home()
+            self.check_cancel()
+            self.send("BOX_GO_TO_EXTRUDE_POS", "M400")
+            self.heat_and_wipe()
+            return
         box = state["box"]
         current = box["T1"]["filament"]
         detected = state[SENSOR]["filament_detected"]
@@ -217,6 +279,9 @@ class Printer:
                 if self.idle(self.status()):
                     self.send("BOX_RESTORE_FAN")
                 raise
+        self.heat_and_wipe()
+
+    def heat_and_wipe(self):
         self.check_filament(self.status())
         self.check_cancel()
         self.send(f"M109 S{self.temperature}", *WIPE, f"M109 S{self.temperature}", "M400", timeout=130)

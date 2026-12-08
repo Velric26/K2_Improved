@@ -73,6 +73,10 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(request(root + "/health", "GET"),
                                  {"service": "k2-auto-pa", "printer": PRINTER, "api": API_VERSION,
                                   "build": build_id(), "busy": False, "supported_nozzles_mm": [.4, .6]})
+                self.assertEqual(request(root + "/plan", "POST", AUTO_PA), {"outer_wall_flow_mm3_s": 20.155})
+                with self.assertRaises(HTTPError) as unplanned:
+                    request(root + "/plan", "POST", {**AUTO_PA, "process": None})
+                self.assertEqual(unplanned.exception.code, 400)
                 first = request(base, "POST", AUTO_PA)
                 first_url = f"{base}/{first['id']}"
                 self.assertTrue(ready.wait(2))

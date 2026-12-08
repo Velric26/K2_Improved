@@ -4,14 +4,18 @@
 - Auto PA searches one PA at the outer wall's flow in the purge chute (chute_pa.py).
 - Auto Adaptive PA searches one PA per distinct feature-loop flow, the same way.
 - Max Flow then Adaptive PA runs both, with the loop flows capped at the measured Max Flow.
+
+The flows come from the raw process settings Orca sends (features.py). plan() is what Orca shows
+before a run, and the run measures exactly that plan.
 """
 
 import math
 from urllib.parse import urlsplit
 
 from chute_pa import MAX_K, check_stroke, flow_groups, measure as measure_chute
+from features import FEATURES, LABELS, PROCESS_KEYS, feature_loops, outer_wall_flow
 from materials import MATERIAL_TYPES
-from printer import Moonraker, Printer
+from printer import SLOTS, Moonraker, Printer, slot_address, slot_name
 from run_max_flow import MaxFlowRun, probe_ceiling
 from session import Cancelled, ChuteSession
 
@@ -19,10 +23,6 @@ KINDS = ("max_flow", "pressure_advance", "adaptive_pa", "flow_then_pa")
 NOZZLE_RANGE_C = (150, 300)  # Hardware sanity bounds. Orca enforces the filament preset range.
 SUPPORTED_NOZZLES_MM = (0.4, 0.6)
 DEFAULT_RETRACTION = (1., 30.)  # mm, mm/s
-# Orca features whose real flow and acceleration the adaptive model covers.
-FEATURES = ("outer_wall", "inner_wall", "solid_infill", "sparse_infill", "gap_fill", "slowed_outer_wall")
-LABELS = {"outer_wall": "Outer wall", "inner_wall": "Inner wall", "solid_infill": "Internal solid infill",
-          "sparse_infill": "Sparse infill", "gap_fill": "Gap fill", "slowed_outer_wall": "Slowed outer wall"}
 
 
 def positive(value):
@@ -35,13 +35,11 @@ def retraction(request):
             request.get("retraction_speed_mm_s", DEFAULT_RETRACTION[1]))
 
 
-def grid(request):
-    """The feature loops from Orca, each with its real flow, speed and acceleration."""
-    loops = request.get("loops")
+def grid(loops, ceiling=None):
+    """The feature loops as rows, checked: both walls, positive values, two flows per acceleration."""
     if (not isinstance(loops, dict) or not {"outer_wall", "inner_wall"} <= loops.keys()
             or not loops.keys() <= set(FEATURES)):
         raise ValueError("Supply the outer and inner wall, and optional infill and slowed wall loops, from Orca.")
-    ceiling = request.get("max_flow_mm3_s")
     rows = []
     for feature in FEATURES:
         if feature not in loops:
@@ -65,37 +63,39 @@ def grid(request):
     return rows
 
 
-def cap_loops(loops, flow):
-    """Slow every feature loop above the measured Max Flow down to it.
+def plan(request):
+    """What a checked request measures, from Orca's raw process settings.
 
-    Capping can leave an acceleration with one distinct flow, which Orca's model ignores, so loops in
-    such a group are dropped. The outer and inner walls are always kept.
+    Auto PA: the outer wall flow, capped by the filament's max volumetric speed, which also stands in
+    when Orca sets the outer wall speed automatically. Adaptive PA: the feature loops, capped at the
+    filament's max flow, or at the slot's probe ceiling when Max Flow measures the real cap first.
     """
-    capped = {}
-    for feature, settings in loops.items():
-        settings = dict(settings)
-        if settings["flow"] > flow:
-            settings["speed"] = settings["speed"] * flow / settings["flow"]
-            settings["flow"] = flow
-        capped[feature] = settings
-    groups = {}
-    for feature, settings in capped.items():
-        groups.setdefault(settings["acceleration"], {})[feature] = round(settings["flow"], 2)
-    for flows in groups.values():
-        if len(set(flows.values())) < 2:
-            for feature in flows:
-                if feature not in ("outer_wall", "inner_wall"):
-                    del capped[feature]
-    return capped
+    kind, process, nozzle = request["kind"], request["process"], request["nozzle_mm"]
+    preset_flow = request["max_flow_mm3_s"]
+    slot = SLOTS[request["slot"]]
+    ceiling = probe_ceiling(slot, request["material"], nozzle)
+    if kind == "pressure_advance":
+        flow = min(outer_wall_flow(process, nozzle) or preset_flow, preset_flow)
+        if flow > ceiling:
+            raise ValueError(f"The outer wall requests {flow:.4g} mm³/s. Auto PA supports up to {ceiling:g} mm³/s "
+                             f"for {request['material']} from {slot_name(slot)}.")
+        return {"outer_wall_flow_mm3_s": flow}
+    if kind in ("adaptive_pa", "flow_then_pa"):
+        cap = preset_flow if kind == "adaptive_pa" else ceiling
+        loops, notes = feature_loops(process, nozzle, cap)
+        grid(loops, cap)
+        return {"loops": loops, "notes": notes}
+    return {}
 
 
 def check_request(payload, printer_host):
-    """Validate an Orca request before anything reaches the printer. Returns (slot letter, material)."""
+    """Validate an Orca request before anything reaches the printer. Returns (slot, material)."""
     if not isinstance(payload, dict) or payload.get("printer") != printer_host:
         raise ValueError("The calibration helper is configured for a different K2.")
     slot, material = payload.get("slot"), payload.get("material")
-    if slot not in ("1A", "1B", "1C", "1D") or material not in MATERIAL_TYPES:
-        raise ValueError("Select a spool in CFS unit 1 whose CFS material matches the filament preset type.")
+    if slot not in SLOTS or material not in MATERIAL_TYPES:
+        raise ValueError("Select a spool in CFS unit 1, or the external spool, whose CFS material matches the "
+                         "filament preset type.")
     kind = payload.get("kind")
     if kind not in KINDS:
         raise ValueError("Unknown K2 calibration type.")
@@ -110,16 +110,21 @@ def check_request(payload, printer_host):
     for key, low, high in (("retraction_mm", 0, 5), ("retraction_speed_mm_s", 5, 100)):
         if key in payload and (type(payload[key]) not in (int, float) or not low <= payload[key] <= high):
             raise ValueError(f"Set the filament retraction between {low:g} and {high:g} ({key}).")
-    ceiling = probe_ceiling(slot[1], material, payload["nozzle_mm"])
+    probe_ceiling(SLOTS[slot], material, payload["nozzle_mm"])
     if kind != "max_flow":
         seed = payload.get("pa_seed")
         if type(seed) not in (int, float) or not 0 <= seed <= MAX_K / 10000:
             raise ValueError(f"Set a fixed starting PA between 0 and {MAX_K / 10000:.3f} in the filament preset.")
-    if kind == "pressure_advance" and payload["max_flow_mm3_s"] > ceiling:
-        raise ValueError(f"Auto PA supports an outer wall flow up to {ceiling:g} mm³/s.")
-    if kind in ("adaptive_pa", "flow_then_pa"):
-        grid({**payload, "max_flow_mm3_s": ceiling} if kind == "flow_then_pa" else payload)
-    return slot[1], material
+        process = payload.get("process")
+        if (not isinstance(process, dict) or not set(PROCESS_KEYS) <= process.keys()
+                or not all(value is None or type(value) in (str, int, float, bool, dict, list)
+                           for value in process.values())):
+            raise ValueError("Send the process settings from the active Orca process preset.")
+        try:
+            plan(payload)
+        except (TypeError, KeyError) as error:
+            raise ValueError(f"Check the process preset ({error}).") from error
+    return SLOTS[slot], material
 
 
 def adaptive_points(conditions, group, flows, results):
@@ -158,10 +163,12 @@ def run_calibration(host, output, request, cancel, update):
         def measure(_session):
             return flow_run.run(request["max_flow_mm3_s"], report, session.stamp)
     else:
+        planned = plan(request)
         if kind == "pressure_advance":
-            conditions = [{"feature": "outer_wall", "flow": request["max_flow_mm3_s"]}]
+            conditions = [{"feature": "outer_wall", "flow": planned["outer_wall_flow_mm3_s"]}]
         else:
-            conditions = grid(request)
+            conditions = grid(planned["loops"])
+            report["notes"] = planned["notes"]
         flows, group = flow_groups([c["flow"] for c in conditions],
                                    probe_ceiling(slot, material, nozzle_mm))
         for flow in flows:
@@ -175,7 +182,7 @@ def run_calibration(host, output, request, cancel, update):
             results = measure_chute(printer, flows, seed, diameter, session.stamp, report, update, title)
             if kind == "pressure_advance":
                 entry = results[0]
-                outcome = {"candidate": entry["pa"], "outer_wall_flow_mm3_s": request["max_flow_mm3_s"],
+                outcome = {"candidate": entry["pa"], "outer_wall_flow_mm3_s": conditions[0]["flow"],
                            "chute_flow_mm3_s": flows[0]}
                 outcome.update({key: entry[key] for key in ("selected_scores", "capped", "reason") if key in entry})
             else:
@@ -186,7 +193,7 @@ def run_calibration(host, output, request, cancel, update):
             return dict(outcome)
 
     result = session.run(measure)
-    result.update(slot=f"1{slot}", material=material, nozzle_mm=nozzle_mm, temperature_c=printer.temperature)
+    result.update(slot=slot_address(slot), material=material, nozzle_mm=nozzle_mm, temperature_c=printer.temperature)
     return result
 
 
@@ -204,11 +211,10 @@ def run_job(host, output, request, cancel, update):
     if measured is None:
         return result
 
-    loops = cap_loops(request["loops"], measured)
-    adaptive_request = {**request, "kind": "adaptive_pa", "max_flow_mm3_s": measured, "loops": loops}
-    result["loops"] = loops
+    # Planned again at the measured Max Flow: faster loops slow down to it.
+    adaptive_request = {**request, "kind": "adaptive_pa", "max_flow_mm3_s": measured}
     try:
-        grid(adaptive_request)
+        result["loops"] = plan(adaptive_request)["loops"]
     except ValueError as error:
         result["pa_message"] = f"Adaptive PA was skipped: capped at {measured:g} mm³/s, {error}"
         return result

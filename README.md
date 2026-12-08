@@ -10,7 +10,7 @@ Stock-firmware improvements for the **Creality K2 Combo (F021)**, tested against
 
 ## Set up the Orca companion
 
-Use Windows with **Python 3.12 or later** and official OrcaSlicer with scripting plugin support. Install the [printer-side calibration adapter](docs/K2-STOCK-AUTO-CALIBRATION.md#restore-the-adapter) first. In PowerShell at the repository root, replace the example address and executable path with the ones for your setup.
+Use Windows with **Python 3.12 or later** and official OrcaSlicer with scripting plugin support. Install the [printer-side calibration adapter](docs/K2-STOCK-AUTO-CALIBRATION.md#install-or-update-the-printer-adapter) first. In PowerShell at the repository root, replace the example address and executable path with the ones for your setup.
 
 ```powershell
 python -m venv .\K2-Orca-CFS\.venv
@@ -24,17 +24,18 @@ To start the companion automatically, run `.\K2-Orca-CFS\Install-K2-Companion-Au
 Calibration constants (material codes, flow ceilings and test plans) live only in the PC companion. The printer adapter checks hardware bounds: the 150–300 °C nozzle range and the live extruder limits. The companion's code, in the adapter folder:
 
 - `orca_auto_pa.py`: the loopback HTTP API Orca talks to.
-- `calibrations.py`: request checks and the calibrations Orca can start.
+- `calibrations.py`: request checks, the plan Orca shows before a run, and the calibrations.
+- `features.py`: the feature flows, worked out from the raw process settings Orca sends.
 - `session.py`: the checks before heating and the verified cleanup every calibration shares.
 - `chute_pa.py` and `scoring.py`: the PA search in the purge chute and how each stroke is scored.
 - `run_max_flow.py` and `flow_model.py`: the Max Flow search and its per-material current model.
 - `printer.py`: the Moonraker client and the printer checks and stock moves.
-- `k2_stock_pa_*.py`: the printer extras.
+- `k2_stock_pa_*.py` and `install_adapter.py`: the printer extras and their installer, which runs on the printer.
 
 Each part checks one version number:
 
 - **Plugin and companion:** the companion’s `/health` reports its `api` version and a `build` hash of its code. The plugin requires the same API version (`REQUIRES_API`).
-- **Companion and printer adapter:** the adapter reports `adapter_version` in its `k2_stock_pa_capture` status. The companion requires the version it was written for (`ADAPTER_VERSION` in `printer.py`).
+- **Companion and printer adapter:** the adapter reports `adapter_version` in its `k2_stock_pa_capture` status. The companion requires the version it was written for (`ADAPTER_VERSION` in `printer.py`), on a [tested firmware](docs/K2-STOCK-AUTO-CALIBRATION.md#firmware-check).
 - **Launcher:** it restarts an idle companion whose build differs from the code on disk. A busy companion keeps running until its calibration ends.
 
 Raise the matching number when a change needs both sides; the tests fail while the two copies differ.

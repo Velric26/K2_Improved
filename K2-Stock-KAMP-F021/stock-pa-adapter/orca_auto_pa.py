@@ -19,15 +19,17 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from calibrations import SUPPORTED_NOZZLES_MM, check_request, run_job
+from calibrations import SUPPORTED_NOZZLES_MM, check_request, plan, run_job
 from materials import CFS_MATERIALS
-from printer import Moonraker, require_adapter
+from printer import EXTERNAL, SLOTS, Moonraker, external_loaded, require_adapter, slot_name
 from run_max_flow import probe_ceiling
 from session import Cancelled
 
 # Raise when the plugin and companion must change together; the plugin requires the same number.
-API_VERSION = 2
-SLOT_QUERY = "/printer/objects/query?box&extruder=nozzle_diameter&k2_stock_pa_capture=adapter_version"
+API_VERSION = 4
+MAX_REQUEST_BYTES = 8192
+SLOT_QUERY = ("/printer/objects/query?box&filament_rack&filament_switch_sensor%20filament_sensor"
+              "&extruder=nozzle_diameter&k2_stock_pa_capture")
 
 
 def build_id(folder=Path(__file__).resolve().parent):
@@ -47,26 +49,40 @@ def cfs_color(value):
 
 
 def calibration_setup(host):
-    """Every CFS unit 1 slot: its material, colour, whether Orca can calibrate it, and its probe ceiling."""
+    """Every spool Orca can show: the CFS unit 1 slots and the external spool.
+
+    Each has its material, colour and probe ceiling, whether it can be used now, and otherwise a note why not.
+    any_material marks the external spool, whose type on the K2 is only a label: it fits every filament preset.
+    """
     status = Moonraker(host).read(SLOT_QUERY)["result"]["status"]
     require_adapter(status)
-    box = status["box"]
     nozzle_mm = status["extruder"]["nozzle_diameter"]
-    if box["state"] != "connect":
-        raise RuntimeError("CFS unit 1 is disconnected.")
-    unit = box["T1"]
-    colors = unit.get("color_value") or []
+    box, rack = status["box"], status.get("filament_rack") or {}
+    external = external_loaded(status)
     slots = []
-    for index, letter in enumerate("ABCD"):
-        address = f"1{letter}"
-        # Every slot is listed; Orca greys out those it cannot calibrate. A slot needs a known material
-        # and its own tool mapping (T1A to T1A, as the stock load commands use it).
-        material = CFS_MATERIALS.get(unit["material_type"][index])
-        mapped = box["map"].get("T" + address) == "T" + address
-        slots.append({"slot": address, "material": material, "loaded": unit["filament"] == letter,
-                      "usable": mapped and material is not None,
-                      "color": cfs_color(colors[index] if index < len(colors) else None),
-                      "max_flow_ceiling_mm3_s": probe_ceiling(letter, material, nozzle_mm) if material else None})
+
+    def add(address, code, color, loaded, problem):
+        material = CFS_MATERIALS.get(code)
+        slot = SLOTS[address]
+        slots.append({"slot": address, "name": slot_name(slot), "material": material, "loaded": loaded,
+                      "any_material": slot == EXTERNAL, "note": problem, "color": cfs_color(color),
+                      "usable": not problem and (material is not None or slot == EXTERNAL),
+                      "max_flow_ceiling_mm3_s": probe_ceiling(slot, material, nozzle_mm) if material else None})
+
+    if box["state"] == "connect":
+        unit = box["T1"]
+        colors = unit.get("color_value") or []
+        for index, letter in enumerate("ABCD"):
+            address = f"1{letter}"
+            problem = ""
+            if box["map"].get("T" + address) != "T" + address:
+                problem = "Mapped to another tool"  # The stock load commands use the slot's own tool.
+            elif external:
+                problem = "Unload the external spool first"
+            add(address, unit["material_type"][index], colors[index] if index < len(colors) else None,
+                unit["filament"] == letter, problem)
+    add(EXTERNAL, rack.get("material_type"), rack.get("color_value"), external,
+        "" if external else "Load it from the K2 screen")
     return {"slots": slots, "nozzle_mm": nozzle_mm}
 
 
@@ -151,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.reply(409, {"message": "A calibration is running."})
             return
-        if self.path != "/calibrations":
+        if self.path not in ("/calibrations", "/plan"):
             self.reply(404, {"message": "Unknown calibration endpoint."})
             return
         if self.headers.get("Origin") or self.headers.get_content_type() != "application/json":
@@ -159,9 +175,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 2048:
+            if not 0 < size <= MAX_REQUEST_BYTES:
                 raise ValueError("Invalid calibration request length.")
             payload = json.loads(self.rfile.read(size))
+            if self.path == "/plan":
+                # What a request would measure, for Orca to show before the user confirms it.
+                check_request(payload, urlsplit(self.server.host).hostname)
+                self.reply(200, plan(payload))
+                return
             job = self.server.start_calibration(payload)
         except ValueError as error:
             self.reply(400, {"message": str(error)})

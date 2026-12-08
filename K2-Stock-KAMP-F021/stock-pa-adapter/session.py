@@ -4,7 +4,7 @@ import json
 import sys
 import time
 
-from printer import SENSOR, limit_command, motion_limits, require_adapter, require_nozzle
+from printer import SENSOR, limit_command, motion_limits, require_adapter, require_nozzle, slot_address
 
 
 class Cancelled(RuntimeError):
@@ -49,8 +49,8 @@ class ChuteSession:
     """Everything a calibration does to the printer outside its own measurement.
 
     open() checks the printer before anything moves or heats: idle, nozzle and bed heaters off, the
-    expected nozzle size, the adapter version and the CFS slot. run() saves the G-code state, loads and
-    wipes the slot, runs the measurement and always cleans up: a hot retract, the heater off, the
+    expected nozzle size, the adapter version and the spool. run() saves the G-code state, loads and
+    wipes the spool, runs the measurement and always cleans up: a hot retract, the heater off, the
     original PA, smooth time and motion limits restored and checked, the head parked off the chute, the
     stock pressure reader checked once strokes have run, and the report written.
     """
@@ -63,7 +63,7 @@ class ChuteSession:
         self.stamp = time.strftime("%H%M%S")
         name = f"{printer.material.lower()}_{printer.slot.lower()}_{self.stamp}_{kind}_summary.json"
         self.report_path = printer.folder / name
-        self.report = {"kind": kind, "slot": f"1{printer.slot}", "material": printer.material,
+        self.report = {"kind": kind, "slot": slot_address(printer.slot), "material": printer.material,
                        "nozzle_mm": nozzle_mm, "temperature_c": printer.temperature, "strokes": 0,
                        "completed": False}
         self.state = self.original = None

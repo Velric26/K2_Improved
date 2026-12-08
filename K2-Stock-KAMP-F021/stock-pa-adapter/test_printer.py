@@ -1,16 +1,26 @@
 import ast
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-from printer import ADAPTER_VERSION, SENSOR, Moonraker, Printer, require_adapter
+from printer import ADAPTER_VERSION, SENSOR, Moonraker, Printer, external_loaded, require_adapter
 from test_fakes import FakeMoonraker
 
 HERE = Path(__file__).resolve().parent
 HOST = "http://192.0.2.118:7125"
+
+
+def printer_functions(path):
+    """The module-level functions of a printer extra, which imports from Klipper and cannot be imported here."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+    namespace = {"subprocess": subprocess}
+    exec(compile(tree, str(path), "exec"), namespace)
+    return namespace
 
 
 def printer(fake=None, slot="B", temperature=240, folder=HERE):
@@ -49,11 +59,33 @@ class AdapterTest(unittest.TestCase):
         self.assertIn(f"ADAPTER_VERSION = {ADAPTER_VERSION}", source.splitlines())
 
     def test_a_missing_or_different_adapter_is_refused(self):
-        require_adapter({"k2_stock_pa_capture": {"adapter_version": ADAPTER_VERSION}})
+        require_adapter({"k2_stock_pa_capture": {"adapter_version": ADAPTER_VERSION, "firmware_tested": True}})
+        with self.assertRaisesRegex(RuntimeError, "not been tested on firmware 1.2.0.0"):
+            require_adapter({"k2_stock_pa_capture": {"adapter_version": ADAPTER_VERSION, "firmware": "1.2.0.0",
+                                                     "firmware_tested": False}})
         for status, installed in (({}, 0), ({"k2_stock_pa_capture": {"samples": 9}}, 0),
                                   ({"k2_stock_pa_capture": {"adapter_version": 99}}, 99)):
             with self.subTest(status=status), self.assertRaisesRegex(RuntimeError, f"is version {installed}, but"):
                 require_adapter(status)
+
+    def test_both_printer_modules_read_and_allow_firmware_the_same_way(self):
+        for name in ("k2_stock_pa_capture.py", "../k2_chamber_bang_bang.py"):
+            with self.subTest(module=name):
+                functions = printer_functions(HERE / name)
+                run = Mock(return_value=Mock(stdout="version=1.1.8.3\n"))
+                with patch.object(subprocess, "run", run):
+                    self.assertEqual(functions["firmware_version"](), "1.1.8.3")
+                self.assertEqual(run.call_args.args[0], ["/usr/sbin/fw_printenv", "version"])
+                run = Mock(side_effect=[OSError("missing"), Mock(stdout="version=1.1.9.0")])
+                with patch.object(subprocess, "run", run):
+                    self.assertEqual(functions["firmware_version"](), "1.1.9.0")
+                with patch.object(subprocess, "run", Mock(side_effect=OSError("missing"))):
+                    self.assertIsNone(functions["firmware_version"]())
+                with patch.object(subprocess, "run", Mock(return_value=Mock(stdout="## Error: version not found"))):
+                    self.assertIsNone(functions["firmware_version"]())
+                config = Mock(get=Mock(return_value=" 1.1.9.0, 1.2.0.0 "))
+                self.assertEqual(functions["allowed_firmware"](config, ("1.1.8.3",)), ("1.1.8.3", "1.1.9.0", "1.2.0.0"))
+                config.get.assert_called_once_with("allow_firmware", "")
 
     def test_printer_adapter_holds_no_calibration_constants(self):
         source = (HERE / "k2_stock_pa_direct.py").read_text(encoding="utf-8")
@@ -103,6 +135,57 @@ class PrinterTest(unittest.TestCase):
         self.assertEqual(head.material_code, "007001")
         with self.assertRaisesRegex(RuntimeError, "Expected PETG in connected CFS slot 1C"):
             Printer(fake, "C", "PETG", 240, HERE).check_slot(fake.status())
+
+
+class ExternalSpoolTest(unittest.TestCase):
+    def spool(self, fake, material="PLA"):
+        return Printer(fake, "EXT", material, 220, HERE)
+
+    def test_only_a_strand_loaded_from_the_external_spool_counts(self):
+        self.assertTrue(external_loaded(FakeMoonraker(loaded="EXT").state))
+        self.assertFalse(external_loaded(FakeMoonraker(loaded="B").state))
+        self.assertFalse(external_loaded(FakeMoonraker(loaded=None).state))
+        # After a restart the CFS forgets slot B, but the nozzle still holds slot B's material.
+        forgotten = FakeMoonraker(loaded="B").state
+        forgotten["box"]["T1"]["filament"] = "None"
+        self.assertFalse(external_loaded(forgotten))
+        # Its type and colour are typed on the K2 screen and can be corrected after loading.
+        relabelled = FakeMoonraker(loaded="EXT").state
+        relabelled["filament_rack"]["material_type"] = "000003"
+        self.assertTrue(external_loaded(relabelled))
+        # A second CFS unit feeding the nozzle is not the external spool either.
+        second = FakeMoonraker(loaded="EXT").state
+        second["box"]["T2"] = {"filament": "A"}
+        self.assertFalse(external_loaded(second))
+
+    def test_it_needs_to_be_loaded_but_takes_any_preset(self):
+        for material in ("PLA", "PETG"):
+            spool = self.spool(FakeMoonraker(loaded="EXT"), material)
+            spool.check_slot(spool.status())
+            self.assertEqual(spool.material_code, "000001")
+        with self.assertRaisesRegex(RuntimeError, "Load the external spool"):
+            self.spool(FakeMoonraker()).check_slot(FakeMoonraker(loaded="B").state)
+
+    def test_preparation_only_heats_and_wipes(self):
+        fake = FakeMoonraker(loaded="EXT")
+        self.spool(fake).prepare_slot(fake.status())
+        self.assertEqual(fake.sent, ["BOX_GO_TO_EXTRUDE_POS", "M400", "M109 S220", "BOX_NOZZLE_CLEAN",
+                                     "BOX_GO_TO_EXTRUDE_POS", "M109 S220", "M400"])
+
+    def test_a_cfs_slot_is_refused_while_it_is_loaded(self):
+        fake = FakeMoonraker(loaded="EXT")
+        with self.assertRaisesRegex(RuntimeError, "Unload it from the K2 screen"):
+            printer(fake).prepare_slot(fake.status())
+        self.assertEqual(fake.sent, [])
+
+    def test_the_printer_adapter_checks_the_same_source(self):
+        loaded = printer_functions(HERE / "k2_stock_pa_direct.py")["source_loaded"]
+        for source in ("B", "EXT"):
+            box = FakeMoonraker(loaded=source).state["box"]
+            self.assertEqual([slot for slot in ("A", "B", "C", "D", "EXT") if loaded(box, slot)], [source])
+        box = FakeMoonraker(loaded="B").state["box"]
+        box["map"]["T1B"] = "T1A"
+        self.assertFalse(loaded(box, "B"))
 
 
 class PrepareSlotTest(unittest.TestCase):

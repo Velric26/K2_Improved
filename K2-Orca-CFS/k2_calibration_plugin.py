@@ -20,7 +20,7 @@ import orca
 
 COMPANION_PORT = 8766
 # The companion API this plugin speaks (API_VERSION in orca_auto_pa.py).
-REQUIRES_API = 2
+REQUIRES_API = 4
 MODES = {"max_flow": "Auto Max Flow", "pressure_advance": "Auto PA",
          "flow_then_pa": "Max Flow then Auto Adaptive PA", "adaptive_pa": "Auto Adaptive PA"}
 
@@ -34,7 +34,7 @@ PAGE = """<!doctype html>
   h2 { font-size: 17px; margin: 20px 0 10px; }
   p { line-height: 1.5; }
   #printer { margin: 0 0 18px; }
-  .fields { display: grid; gap: 12px; grid-template-columns: 2fr 1fr; }
+  .fields { display: grid; gap: 12px; grid-template-columns: 3fr 2fr; align-items: start; }
   label { display: grid; gap: 5px; min-width: 0; }
   select { width: 100%; }
   .picker { position: relative; display: block; }
@@ -46,7 +46,8 @@ PAGE = """<!doctype html>
   @supports (appearance: base-select) {
     .picker select, .picker select::picker(select) { appearance: base-select; }
     .picker select { padding: 5px 8px; border: 1px solid rgba(128, 128, 128, .6); border-radius: 4px;
-                     background: Field; color: FieldText; font: inherit; }
+                     background: Field; color: FieldText; font: inherit;
+                     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .picker select.colored { padding-left: 30px; }
     .picker select::picker(select) { margin-top: 2px; padding: 3px 0; border: 1px solid rgba(128, 128, 128, .6);
                                      border-radius: 4px; background: Canvas; color: CanvasText; }
@@ -76,7 +77,7 @@ PAGE = """<!doctype html>
   <p id="printer">Connecting to the K2 companion…</p>
   <div class="fields">
     <label>Orca filament preset<span class="picker"><span class="swatch" id="preset-color" hidden></span><select id="preset" aria-describedby="preset-note"></select></span></label>
-    <label>CFS slot<span class="picker"><span class="swatch" id="slot-color" hidden></span><select id="slot"></select></span></label>
+    <label>Spool<span class="picker"><span class="swatch" id="slot-color" hidden></span><select id="slot"></select></span></label>
   </div>
   <p id="preset-note" hidden></p>
   <h2 class="group">Calibrate</h2>
@@ -87,7 +88,7 @@ PAGE = """<!doctype html>
     <button type="button" id="both" class="wide">Max Flow, then Auto Adaptive PA<small>Measures Max Flow, then Adaptive PA with flows capped at it, all in the purge chute</small></button>
   </div>
   <div class="tools">
-    <button type="button" id="refresh">Refresh presets and slots</button>
+    <button type="button" id="refresh">Refresh presets and spools</button>
     <button type="button" id="cancel" disabled>Cancel</button>
   </div>
   <p id="status" role="status" aria-live="polite"></p>
@@ -113,28 +114,30 @@ PAGE = """<!doctype html>
     return option;
   }
   function paint(id, color) {
-    // The square in a dropdown shows the colour of the chosen filament preset or CFS spool.
+    // The square in a dropdown shows the colour of the chosen filament preset or spool.
     const valid = isColor(color);
     el(id + '-color').hidden = !valid;
     el(id + '-color').style.background = valid ? color : '';
     el(id).classList.toggle('colored', valid);
   }
-  // A slot can be chosen when the CFS can feed it and it holds the preset's filament type.
-  const fits = (s, preset) => Boolean(preset && !preset.issue && s.usable && s.material === preset.material);
+  // A spool can be chosen when the printer can use it now and it holds the preset's filament type. The external
+  // spool's type is only a label typed on the K2, so it fits every preset and the confirmation shows a difference.
+  const fits = (s, preset) => Boolean(preset && !preset.issue && s.usable &&
+    (s.any_material || s.material === preset.material));
   function updateSlots(previous) {
     const preset = chosenPreset();
     let note = preset?.issue || '';
     if (preset && !preset.issue && state.printer && !state.slots.some(s => fits(s, preset))) {
-      note = 'No CFS slot in unit 1 holds ' + preset.material + '.';
+      note = 'No usable spool holds ' + preset.material + '.';
     }
     el('preset-note').textContent = note;
     el('preset-note').hidden = !note;
     el('slot').replaceChildren();
-    el('slot').add(entry('Select a CFS slot', '', null));
-    // Every slot is listed; those that do not fit are greyed out and cannot be selected.
+    el('slot').add(entry('Select a spool', '', null));
+    // Every spool is listed; those that do not fit are greyed out, with the reason, and cannot be selected.
     for (const s of state.slots) {
-      const label = s.slot + ' · ' + (s.material || 'Unknown material') +
-                    (s.loaded ? ' · Loaded' : '') + (s.material && !s.usable ? ' · Unavailable' : '');
+      const label = s.name + ' · ' + (s.material || 'Unknown material') +
+                    (s.loaded ? ' · Loaded' : '') + (s.note ? ' · ' + s.note : '');
       const option = entry(label, s.slot, s.color);
       option.disabled = !fits(s, preset);
       el('slot').add(option);
@@ -305,101 +308,26 @@ def setting(value, base=None):
     return None if value is None else float(value)
 
 
-def width_value(nozzle, value):
-    value = scalar(value)
-    if isinstance(value, str) and value.endswith("%"):
-        return nozzle * float(value[:-1]) / 100
-    if isinstance(value, dict):
-        return float(value["value"]) * (nozzle / 100 if value["percent"] else 1)
-    return float(value) if value not in (None, "") else 0.
+# Process and printer settings the companion plans the Auto PA and Adaptive PA flows from (features.py).
+PROCESS_KEYS = ("layer_height", "line_width", "outer_wall_line_width", "inner_wall_line_width",
+                "sparse_infill_line_width", "internal_solid_infill_line_width",
+                "outer_wall_speed", "inner_wall_speed", "small_perimeter_speed", "sparse_infill_speed",
+                "internal_solid_infill_speed", "gap_infill_speed", "default_acceleration",
+                "outer_wall_acceleration", "inner_wall_acceleration", "sparse_infill_acceleration",
+                "internal_solid_infill_acceleration", "machine_max_acceleration_extruding")
 
 
-def line_area(bundle, nozzle, width_key):
-    def config(key):
-        return scalar(bundle.full_config_value(key))
-
-    width = width_value(nozzle, config(width_key)) or width_value(nozzle, config("line_width")) or 1.125 * nozzle
-    layer = float(config("layer_height"))
-    area = layer * (width - layer * (1 - math.pi / 4))
-    if not all(math.isfinite(v) for v in (width, layer, area)) or area <= 0 or layer <= 0:
-        raise ValueError(f"Check the {width_key.replace('_', ' ')} and layer height in the process preset.")
-    return area
-
-
-def wall_geometry(bundle, nozzle, wall):
-    speed = float(scalar(bundle.full_config_value(f"{wall}_wall_speed")))
-    if not math.isfinite(speed) or speed < 0:
-        raise ValueError(f"Check {wall} wall width, speed and layer height in the process preset.")
-    return line_area(bundle, nozzle, f"{wall}_wall_line_width"), speed
-
-
-def wall_flow(bundle, nozzle, wall):
-    area, speed = wall_geometry(bundle, nozzle, wall)
-    return area * speed
+def process_settings(bundle):
+    """The raw values of PROCESS_KEYS from the active presets, as Orca stores them."""
+    settings = {}
+    for key in PROCESS_KEYS:
+        value = scalar(bundle.full_config_value(key))
+        settings[key] = value if value is None or isinstance(value, (str, int, float, dict)) else str(value)
+    return settings
 
 
 LOOP_LABELS = {"outer_wall": "Outer wall", "inner_wall": "Inner wall", "solid_infill": "Internal solid infill",
                "sparse_infill": "Sparse infill", "gap_fill": "Gap fill", "slowed_outer_wall": "Slowed outer wall"}
-
-
-def feature_loops(bundle, nozzle, ceiling):
-    """The real flow, speed and acceleration of each feature the Adaptive PA model covers.
-
-    Returns the loops and notes about features left out. Orca ignores an acceleration with a single
-    flow, so the infill pair is dropped when its two flows match.
-    """
-    def config(key, base=None):
-        return setting(bundle.full_config_value(key), base)
-
-    default = config("default_acceleration") or 0.
-    if not math.isfinite(default) or default <= 0:
-        raise ValueError("Set a positive normal printing acceleration in the active process preset.")
-    cap = config("machine_max_acceleration_extruding") or float("inf")
-
-    def loop(area, speed, accel):
-        speed = min(speed or ceiling / area, ceiling / area)
-        return {"flow": min(speed * area, ceiling), "speed": speed, "acceleration": min(accel or default, cap)}
-
-    loops, notes = {}, []
-    for wall in ("outer", "inner"):
-        area, speed = wall_geometry(bundle, nozzle, wall)
-        loops[f"{wall}_wall"] = loop(area, speed, config(f"{wall}_wall_acceleration"))
-    outer_area, outer_speed = wall_geometry(bundle, nozzle, "outer")
-    slowed = config("small_perimeter_speed", outer_speed)
-    if slowed and slowed < loops["outer_wall"]["speed"]:
-        loops["slowed_outer_wall"] = loop(outer_area, slowed, loops["outer_wall"]["acceleration"])
-    else:
-        notes.append("Slowed outer wall left out: no small-perimeter speed below the outer-wall speed.")
-    for feature, prefix in (("sparse_infill", "sparse_infill"), ("solid_infill", "internal_solid_infill")):
-        speed = config(f"{prefix}_speed")
-        if speed:
-            loops[feature] = loop(line_area(bundle, nozzle, f"{prefix}_line_width"), speed,
-                                  config(f"{prefix}_acceleration", default))
-    if ("solid_infill" in loops and "sparse_infill" in loops and loops["solid_infill"]["acceleration"]
-            == loops["sparse_infill"]["acceleration"]
-            and round(loops["solid_infill"]["flow"], 2) == round(loops["sparse_infill"]["flow"], 2)):
-        del loops["solid_infill"]
-        notes.append("Internal solid infill left out: it prints at the same flow and acceleration as sparse infill.")
-    # Gap fill prints at the default acceleration with the normal line width. It is only added when its
-    # acceleration has a single flow, so it gives that acceleration the second flow Orca needs.
-    gap = config("gap_infill_speed")
-    if gap:
-        gap_loop = loop(line_area(bundle, nozzle, "line_width"), gap, default)
-        flows = {round(v["flow"], 2) for v in loops.values() if v["acceleration"] == gap_loop["acceleration"]}
-        if len(flows) == 1 and round(gap_loop["flow"], 2) not in flows:
-            loops["gap_fill"] = gap_loop
-    groups = {}
-    for feature, values in loops.items():
-        groups.setdefault(values["acceleration"], {})[feature] = round(values["flow"], 2)
-    for accel, flows in groups.items():
-        if len(set(flows.values())) < 2:
-            dropped = [feature for feature in flows if feature not in ("outer_wall", "inner_wall")]
-            for feature in dropped:
-                del loops[feature]
-            if dropped:
-                notes.append(f"{', '.join(LOOP_LABELS[f] for f in dropped)} left out: Orca ignores an acceleration "
-                             f"({accel:g} mm/s²) with a single flow.")
-    return loops, notes
 
 
 def filament_retraction(bundle, preset):
@@ -422,27 +350,28 @@ def selected_nozzle(bundle, printer=None):
     return float(scalar(preset.config_value("nozzle_diameter")))
 
 
-def request_for(mode, profile, slot, printer, nozzle, outer, inner, *, loops=None):
+def material_warning(profile, slot):
+    """What to check before calibrating a spool the K2 has labelled as something else."""
+    if slot["material"] == profile["material"]:
+        return ""
+    label = f"as {slot['material']}" if slot["material"] else "without a material"
+    return (f"\n\nCheck the spool: the K2 has it set {label}, and this preset is {profile['material']}. It will be heated to "
+            f"{profile['temperature']} °C and calibrated as {profile['material']}. Continue only if that is what is loaded.")
+
+
+def request_for(mode, profile, slot, printer, nozzle, process=None):
     if mode not in MODES:
         raise ValueError("Choose a calibration.")
     if not slot.get("usable"):
-        raise ValueError("The CFS cannot feed this slot for a calibration. Choose another slot.")
-    if slot["material"] != profile["material"]:
-        raise ValueError("The CFS material needs to match the filament preset.")
+        raise ValueError(f"{slot['name']} cannot be used now. {slot['note']}".strip())
+    if slot["material"] != profile["material"] and not slot.get("any_material"):
+        raise ValueError("The spool's material on the K2 needs to match the filament preset.")
     payload = {"kind": mode, "printer": printer, "slot": slot["slot"], "material": profile["material"],
                "temperature_c": profile["temperature"], "nozzle_mm": nozzle,
                "filament_diameter_mm": profile["diameter"], "max_flow_mm3_s": profile["flow"]}
-    if mode == "pressure_advance":
-        max_flow = profile["flow"]
-        peak = min(outer or max_flow, max_flow)
-        limit = slot.get("max_flow_ceiling_mm3_s")
-        if limit is None or peak > limit:
-            allowed = f"up to {limit:g} mm³/s" if limit is not None else "no flow"
-            raise ValueError(f"The outer wall requests {peak:g} mm³/s. Auto PA supports {allowed} "
-                             f"at {profile['temperature']} °C for {profile['material']} in CFS {slot['slot']}.")
-        payload.update(max_flow_mm3_s=peak, pa_seed=float(profile["pa"]))
-    elif mode in ("adaptive_pa", "flow_then_pa"):
-        payload.update(loops=loops, pa_seed=float(profile["pa"]))
+    if mode != "max_flow":
+        # The companion works out the flows from these raw settings and shows them first (/plan).
+        payload.update(process=process, pa_seed=float(profile["pa"]))
     return payload
 
 
@@ -519,7 +448,7 @@ def describe_result(mode, result, request):
             lines.extend(["", "Auto Adaptive PA with flows capped at the measured Max Flow", *adaptive_lines])
             changes.update(adaptive_changes)
     elif pa is not None:
-        lines.append(f"Outer-wall PA target: {request['max_flow_mm3_s']:.4g} mm³/s.")
+        lines.append(f"Outer-wall PA target: {pa['outer_wall_flow_mm3_s']:.4g} mm³/s.")
     if pa is not None:
         candidate = pa.get("candidate")
         if candidate is None:
@@ -575,7 +504,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
         nozzle = selected_nozzle(bundle)
         profiles, default = list_profiles(bundle)
         self.publish(busy=True, profiles=profiles, default_preset=default, nozzle=f"{nozzle:g}",
-                     calibration_supported=False, status="Reading the K2 nozzle setting and CFS slots…")
+                     calibration_supported=False, status="Reading the K2 nozzle setting and spools…")
         self.launch(self.read_slots, nozzle, bool(profiles))
 
     def read_slots(self, nozzle, has_profiles):
@@ -602,7 +531,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
             elif not has_profiles:
                 status = f"No saved filament presets are compatible with the active {nozzle:g} mm printer preset."
             else:
-                status = "Select a filament preset and its matching CFS slot."
+                status = "Select a filament preset and its matching spool."
             self.health = health
             self.publish(busy=False, printer=health["printer"], slots=setup["slots"], status=status,
                          calibration_supported=supported)
@@ -618,34 +547,28 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
 
     def start(self, mode, name, address):
         if not self.health:
-            raise RuntimeError("Connect the K2 companion and refresh the slots.")
+            raise RuntimeError("Connect the K2 companion and refresh the spools.")
         slot = next((s for s in self.state["slots"] if s["slot"] == address), None)
         if slot is None:
-            raise ValueError("Select a connected CFS slot.")
+            raise ValueError("Select a spool.")
         bundle = orca.host.preset_bundle()
         profile = get_profile(bundle, name)
         nozzle = selected_nozzle(bundle, self.health["printer"])
         if (not self.state["calibration_supported"] or f"{nozzle:g}" != self.state["nozzle"]):
             raise ValueError("Refresh the presets and confirm that Orca and the K2 report the same nozzle diameter.")
         preset = bundle.filaments.find_preset(name)
-        outer = wall_flow(bundle, nozzle, "outer") if mode == "pressure_advance" else 0.
-        inner = 0.
-        loops, notes = None, []
-        if mode == "adaptive_pa":
-            loops, notes = feature_loops(bundle, nozzle, profile["flow"])
-        elif mode == "flow_then_pa":
-            # The measured Max Flow caps these targets once step 1 finishes.
-            loops, notes = feature_loops(bundle, nozzle, slot["max_flow_ceiling_mm3_s"])
-        payload = request_for(mode, profile, slot, self.health["printer"], nozzle, outer, inner, loops=loops)
+        payload = request_for(mode, profile, slot, self.health["printer"], nozzle, process_settings(bundle))
         # Printer retraction, overridden by the filament where it does, for every calibration. It stays out of
         # the profile, which Apply compares against the preset to confirm nothing changed.
         payload.update(filament_retraction(bundle, preset))
-        text = (f"{MODES[mode]} · {profile['name']} · CFS {address} · {nozzle:g} mm nozzle\n\n"
+        planned = companion("POST", "/plan", payload)
+        text = (f"{MODES[mode]} · {profile['name']} · {slot['name']} · {nozzle:g} mm nozzle\n\n"
                 + "Keep the purge chute clear"
                 + " and stay by the printer. "
-                + f"The nozzle will heat to {profile['temperature']} °C and the toolhead will move.")
+                + f"The nozzle will heat to {profile['temperature']} °C and the toolhead will move."
+                + material_warning(profile, slot))
         if mode == "pressure_advance":
-            text += f"\n\nOuter-wall PA target from the active process preset: {payload['max_flow_mm3_s']:.4g} mm³/s."
+            text += f"\n\nOuter-wall PA target from the active process preset: {planned['outer_wall_flow_mm3_s']:.4g} mm³/s."
         elif mode in ("adaptive_pa", "flow_then_pa"):
             if mode == "flow_then_pa":
                 text += ("\n\nStep 1 measures Max Flow. Step 2 then runs Auto Adaptive PA with the loop flow targets "
@@ -653,9 +576,9 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
             text += ("\n\nAdaptive PA is measured in the purge chute: one PA search per distinct loop flow, with "
                      "the stock nozzle wipe between strokes. Acceleration does not change the chute PA, so every "
                      "loop at a flow takes that flow's PA. No bed heating or printing.")
-            for feature, target in loops.items():
+            for feature, target in planned["loops"].items():
                 text += f"\n{LOOP_LABELS[feature]}: {target['flow']:.4g} mm³/s, {target['acceleration']:.4g} mm/s²"
-            for note in notes:
+            for note in planned["notes"]:
                 text += f"\n{note}"
         if orca.host.ui.message(text, title=self.get_name(), buttons="yes_no", icon="question") != "yes":
             return

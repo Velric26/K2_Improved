@@ -12,7 +12,8 @@ import json
 import statistics
 from pathlib import Path
 
-from printer import CALIBRATION_LIMITS, CALIBRATION_SMOOTH, PURGE_POSITION, Moonraker, Printer, limit_command
+from printer import (CALIBRATION_LIMITS, CALIBRATION_SMOOTH, PURGE_POSITION, SLOTS, Moonraker, Printer,
+                     limit_command)
 from scoring import score_edges
 from session import ChuteSession
 
@@ -77,7 +78,7 @@ def summarize(captures):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True)
-    parser.add_argument("--slot", required=True, choices="ABCD")
+    parser.add_argument("--slot", required=True, choices=sorted(SLOTS.values()))
     parser.add_argument("--material", required=True)
     parser.add_argument("--temperature", type=int, required=True)
     parser.add_argument("--flows", type=float, nargs="+", required=True)

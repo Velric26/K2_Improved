@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import subprocess
 from collections import deque
 from pathlib import Path
 
@@ -13,7 +14,29 @@ from .k2_stock_pa_zip import unzip_data
 
 PRESSURE_REPLY = "resault_prtouch_pres"
 # Raise with any change to these extras; the PC companion requires the same number.
-ADAPTER_VERSION = 2
+ADAPTER_VERSION = 4
+# Stock firmware these extras were tested on. They use private Klipper and Creality internals, so on
+# any other firmware the extrusion commands refuse until the self-tests pass and the user allows it.
+TESTED_FIRMWARE = ("1.1.8.3",)
+
+
+def firmware_version():
+    """The stock firmware version from the U-Boot environment, or None if it cannot be read."""
+    for command in ("/usr/sbin/fw_printenv", "fw_printenv"):
+        try:
+            reply = subprocess.run([command, "version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   universal_newlines=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        name, _, value = reply.strip().partition("=")
+        return value if name == "version" and value else None
+    return None
+
+
+def allowed_firmware(config, tested):
+    """The tested firmware versions plus any the user lists after passing the self-tests."""
+    extra = tuple(value.strip() for value in config.get("allow_firmware", "").split(",") if value.strip())
+    return tuple(tested) + extra
 
 
 class StockPressureCapture:
@@ -21,14 +44,17 @@ class StockPressureCapture:
         self.printer = config.get_printer()
         self.gcode = self.printer.lookup_object("gcode")
         self.last = {}
+        self.firmware = firmware_version()
+        self.firmware_tested = self.firmware in allowed_firmware(config, TESTED_FIRMWARE)
         self.gcode.register_command(
             "STOCK_PA_CAPTURE", self.cmd_CAPTURE,
             desc="Save stock pressure samples and extruder moves on the motion clock",
         )
-        self.direct = StockDirectPressure(self.printer)
+        self.direct = StockDirectPressure(self.printer, self.firmware, self.firmware_tested)
 
     def get_status(self, _eventtime):
-        return dict(self.last, adapter_version=ADAPTER_VERSION)
+        return dict(self.last, adapter_version=ADAPTER_VERSION, firmware=self.firmware,
+                    firmware_tested=self.firmware_tested)
 
     def cmd_CAPTURE(self, gcmd):
         count = gcmd.get_int("WINDOWS", 1, minval=1, maxval=64)

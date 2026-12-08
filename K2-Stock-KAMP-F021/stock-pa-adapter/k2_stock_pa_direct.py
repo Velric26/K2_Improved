@@ -79,6 +79,14 @@ def decode_samples(packets, samples):
     return len(samples) - before
 
 
+def source_loaded(box, slot):
+    """Whether the strand comes from this CFS unit 1 slot or, for EXT, from no CFS slot at all."""
+    if slot == "EXT":
+        return all(str((box.get(unit) or {}).get("filament")) == "None" for unit in ("T1", "T2", "T3", "T4"))
+    address = "T1%s" % slot
+    return box["state"] == "connect" and box["map"][address] == address and box["T1"]["filament"] == slot
+
+
 def timing_stats(samples):
     intervals = [later[0] - earlier[0] for earlier, later in zip(samples, samples[1:])]
     if not intervals:
@@ -143,8 +151,10 @@ class StockExtruderCurrent:
 
 
 class StockDirectPressure:
-    def __init__(self, printer):
+    def __init__(self, printer, firmware=None, firmware_tested=False):
         self.printer = printer
+        self.firmware = firmware
+        self.firmware_tested = firmware_tested
         self.reactor = printer.get_reactor()
         self.gcode = printer.lookup_object("gcode")
         self.gcode.register_command("STOCK_PA_DIRECT_TEST", self.cmd_TEST,
@@ -275,8 +285,8 @@ class StockDirectPressure:
     def flow_profile(self, gcmd):
         slot = gcmd.get("SLOT")
         material = gcmd.get("MATERIAL", "")
-        if slot not in ("A", "B", "C", "D") or not re.fullmatch(r"[A-Za-z0-9_-]{0,16}", material):
-            raise gcmd.error("Select a slot in CFS unit 1.")
+        if slot not in ("A", "B", "C", "D", "EXT") or not re.fullmatch(r"[A-Za-z0-9_-]{0,16}", material):
+            raise gcmd.error("Select a slot in CFS unit 1, or SLOT=EXT for the external spool.")
         target = gcmd.get_int("TEMPERATURE", minval=NOZZLE_RANGE_C[0], maxval=NOZZLE_RANGE_C[1])
         diameter = gcmd.get_float("DIAMETER", 1.75, above=0.)
         if not math.isfinite(diameter):
@@ -289,7 +299,15 @@ class StockDirectPressure:
         config = self.printer.lookup_object("configfile").get_status(now)["settings"]["extruder"]
         return config["max_extrude_only_velocity"] * math.pi * (diameter / 2) ** 2
 
+    def require_tested_firmware(self, gcmd):
+        """Extrusion commands run only on tested firmware; the read-only self-tests always run."""
+        if not self.firmware_tested:
+            raise gcmd.error("This adapter has not been tested on firmware %s. Run STOCK_PA_DIRECT_TEST and "
+                             "STOCK_PA_DIRECT_MOTOR_TEST; if both pass, add 'allow_firmware: %s' to "
+                             "[k2_stock_pa_capture] and power-cycle the printer." % (self.firmware, self.firmware))
+
     def cmd_STROKE(self, gcmd):
+        self.require_tested_firmware(gcmd)
         slot, material_code, target, diameter = self.flow_profile(gcmd)
         flow = gcmd.get_float("FLOW", above=0., maxval=self.flow_limit(diameter))
         if not math.isfinite(flow):
@@ -326,6 +344,7 @@ class StockDirectPressure:
         self.benchmark(gcmd, 1, True, stroke, feeds, nozzle_target=target)
 
     def cmd_CURRENT_FLOW(self, gcmd):
+        self.require_tested_firmware(gcmd)
         slot, material, target, diameter = self.flow_profile(gcmd)
         flow = gcmd.get_int("FLOW", minval=CURRENT_PROBE_MIN_FLOW, maxval=int(self.flow_limit(diameter)))
         name = self.capture_name(gcmd)
@@ -378,16 +397,13 @@ class StockDirectPressure:
         self.check_extrusion_state(gcmd, slot, material_code, target)
 
     def check_extrusion_state(self, gcmd, slot, material_code, target):
-        index = "ABCD".index(slot)
-        address = "T1%s" % slot
         now = self.reactor.monotonic()
         toolhead = self.printer.lookup_object("toolhead")
         nozzle = toolhead.get_extruder().get_heater().get_status(now)
         box = self.printer.lookup_object("box").get_status(now)
         filament = self.printer.lookup_object("filament_switch_sensor filament_sensor").get_status(now)
         if (toolhead.get_status(now)["homed_axes"] != "xyz" or abs(nozzle["temperature"] - target) > 5
-                or nozzle["target"] != target or box["state"] != "connect"
-                or box["map"][address] != address or box["T1"]["filament"] != slot
+                or nozzle["target"] != target or not source_loaded(box, slot)
                 or not filament["filament_detected"]):
             raise gcmd.error("The extrusion stroke requires XYZ homed and filament loaded from slot %s at %d °C."
                              % (slot, target))
