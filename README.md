@@ -1,6 +1,6 @@
 # K2 Improved
 
-Stock-firmware improvements for the **Creality K2 Combo (F021)**, tested against **1.1.8.3**. The project includes KAMP adaptive meshing, an OrcaSlicer calibration plugin, and an optional chamber heater overlay. Creality’s stock firmware handles printing and the CFS.
+Stock-firmware improvements for the **Creality K2 Combo (F021)**, tested against **1.1.8.3** and running on **1.1.8.9** with the same files. The project includes KAMP adaptive meshing, an OrcaSlicer calibration plugin, and an optional chamber heater overlay. Creality’s stock firmware handles printing and the CFS.
 
 - [Stock firmware, mesh, and update recovery](docs/K2-STOCK-FIRMWARE-KAMP-AUTO-PA.md)
 - [Orca Auto PA and Auto Max Flow](docs/K2-STOCK-AUTO-CALIBRATION.md)

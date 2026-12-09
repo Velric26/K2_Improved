@@ -112,5 +112,7 @@ The extras use private Klipper and Creality internals, so they were tested on on
 
 ```ini
 [k2_stock_pa_capture]
-allow_firmware: 1.1.9.0
+allow_firmware: 1.1.8.9
 ```
+
+**1.1.8.9** passed both self-tests on Dec 9, 2026 and runs with this setting. Its Klipper Python files are the same as 1.1.8.3's. `STOCK_PA_DIRECT_TEST` failed once right after boot on its 40–250 ms timing check for the stock pressure read, then passed three times, so repeat a single failure before judging a release.

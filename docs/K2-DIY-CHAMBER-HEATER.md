@@ -44,12 +44,12 @@ Creality Print files that send `M141 S35` to keep a PLA chamber cool now heat to
 
 #### Reinstall after a firmware reset or update
 
-A firmware update or reset restores the stock `display-server` and stock macros. The patch only accepts the stock **1.1.8.3** binary (SHA-256 `0e23e687…25190`). If Creality ships a new release, recheck the addresses before patching.
+A firmware update keeps the patched `display-server`, because it lives in the writable system layer. On its first boot, though, the new release replaces `gcode_macro.cfg` with the stock file and deletes `chamber_heater_fan_ac.cfg`, so put those back as in the [update steps](K2-STOCK-FIRMWARE-KAMP-AUTO-PA.md#official-updates-and-restoration). A factory reset restores the stock binary too. The patch only accepts the stock binary of **1.1.8.3** (SHA-256 `0e23e687…25190`), which **1.1.8.9** ships unchanged. If a later release ships a different one, recheck the addresses before patching.
 
 1. Reapply the stock overlay and the chamber heater as described in [Restore or roll back](#restore-or-roll-back). The [overlay archive](../K2-Stock-KAMP-F021/overlay-f021-1.1.8.3.tar.gz) and the [`overlay`](../K2-Stock-KAMP-F021/overlay) folder contain the same files, including the chamber `M141` / `M191` / `CHAMBER_EXHAUST` macros. Its macros switch the PA0 board fan only while `[output_pin board_dissipation_fan]` exists, so removing that section from `printer.cfg` is the only edit the heater needs. Restart Klipper while idle and confirm `M141` reports *Set the chamber heater target* in Fluidd's command help.
 2. Copy `/usr/bin/display-server` from the printer to the PC and build the patched binary:
    `python K2-Stock-KAMP-F021/patch_chamber_touch.py display-server.stock display-server`
-   The script refuses any binary except stock 1.1.8.3. The result must hash to `cdcc2660653a65d55a8b00a8d65dffef70aa2b8769b48deb58e59177365f937d`.
+   The script refuses any binary except that stock one. The result must hash to `cdcc2660653a65d55a8b00a8d65dffef70aa2b8769b48deb58e59177365f937d`.
 3. Put that `display-server` and [`install_chamber_touch.py`](../K2-Stock-KAMP-F021/install_chamber_touch.py) in one folder on the printer, for example `/mnt/UDISK/k2-chamber-touch-stage`. With every heater target at zero, run `python3 install_chamber_touch.py` there.
 4. Power-cycle the printer. Set a chamber target on Home and check the tile shows `/target°C` and the Axis/Temp arrow view.
 

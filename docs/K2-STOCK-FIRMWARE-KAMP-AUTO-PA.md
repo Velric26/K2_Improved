@@ -1,6 +1,6 @@
 # Stock firmware and local changes on the K2 Combo
 
-**November 21, 2026.** This base K2 Combo runs the Creality F021 stock stack with the stock extruder and CFS. It now uses a 0.4 mm nozzle; the November print reviews below used a 0.6 mm nozzle. The overlay targets firmware **1.1.8.3**. The live Klipper build reports `09faed31-dirty`.
+**November 21, 2026.** This base K2 Combo runs the Creality F021 stock stack with the stock extruder and CFS. It now uses a 0.4 mm nozzle; the November print reviews below used a 0.6 mm nozzle. The overlay targets firmware **1.1.8.3**. Since Dec 9, 2026, the printer runs **1.1.8.9** with the same files ([update notes](#official-updates-and-restoration)). Both report the Klipper build `09faed31-dirty`.
 
 ## Current setup
 
@@ -51,14 +51,26 @@ The K2 ships with a well-known root password, and its Dropbear SSH server accept
 3. **Change the password.** Run `ssh -t -i $env:USERPROFILE\.ssh\k2_ed25519 root@<printer> passwd` and type a new, long password twice. The key keeps working, so a typo cannot lock you out. `logread` shows `password for root changed by root`.
 4. **Check both logins.** `ssh -o PubkeyAuthentication=no root@<printer> exit` must accept the new password, and the key test from step 2 must still print `ok`.
 
-To undo, copy the saved `shadow` back to `/etc/shadow`. To remove the key, delete its line from `/etc/dropbear/authorized_keys`. A Creality firmware update can reset either one, so repeat these checks after updating.
+To undo, copy the saved `shadow` back to `/etc/shadow`. To remove the key, delete its line from `/etc/dropbear/authorized_keys`. The 1.1.8.9 update kept both, because they live in the writable system layer. A factory reset may not, so repeat these checks after either.
 
 ## Official updates and restoration
 
-1. **Back up the active printer and presets.** Keep a copy of the clean stock config for the installed release, the current modified config and Klipper extras, the slicer presets, and the calibration reports off the printer. Record the printer and CFS versions. [OpenKlipper stock-return instructions](https://github.com/grant0013/K2-OpenKlipper/blob/main/docs/INSTALL.md#creality-firmware-updates)
-2. **Restore clean stock for the installed release and apply the official update.** Use Creality’s touchscreen OTA or documented USB procedure. Check the CFS version afterward because the update can upgrade the CFS too. Save a fresh stock backup before reapplying overlays. [Creality update guide](https://www.creality.com/blog/k2-series-cfs-firmware-upgrade-guide) · [Firmware downloads](https://www.creality.com/download/k2-series-3d-printer)
-3. **Reapply the reviewed changes while idle and with the heaters off.** Rebase KAMP on the new stock files and verify adaptive bounds. Reinstall the [calibration adapter](K2-STOCK-AUTO-CALIBRATION.md#install-or-update-the-printer-adapter) and [chamber heater overlay](K2-DIY-CHAMBER-HEATER.md#restore-or-roll-back), and redo the [camera start script and Moonraker line](#camera-in-fluidd). Use the new stock backup for rollback on that release.
-4. **Verify one path at a time.** Check that the changed root password and SSH key still work, and redo [Secure SSH access](#secure-ssh-access) if either was reset. Check the loaded `START_PRINT` soak schedule and confirm the bed wait and any chamber minimum wait come before `BED_MESH_CALIBRATE`. Check a small off-center adaptive mesh, Orca CFS mapping, and one calibration result. Check chamber output and shutoff with its AC supply isolated before a powered test.
+What an update does, as seen going from 1.1.8.3 to **1.1.8.9** on Dec 9, 2026:
+
+- **The new release goes to the other system partition.** The K2 has two (`rootfsA`, `rootfsB`), so the previous release stays on the one it left.
+- **Changes to system files stay.** They live in a writable layer (`/overlay/upper`) that updates don't clear: the Klipper extras, the patched `display-server` and `webcam.py`, the go2rtc start script, the SSH key and the root password. They hide the new release's files of the same name, so a release that changes `display-server` or `webcam.py` needs them patched again.
+- **The first boot empties the config folder.** Creality's `master-server` kept `printer.cfg`, replaced `gcode_macro.cfg` with the stock file, and deleted everything else it hadn't shipped: `KAMP/`, the chamber include, backups and the `printer-*.cfg` autosaves. Klipper then stopped on the missing KAMP include. Later boots don't repeat this.
+- **Klipper's start script can replace `printer.cfg`.** It does so when the `Version:` line at the top differs from the release's default, keeping only the `SAVE_CONFIG` block and saving the old file as `printer.cfg.1`. 1.1.8.9 kept `v1.1.260206`, so `printer.cfg` stayed.
+
+1.1.8.9 changed `master-server`, `app-server`, `web-server`, the camera tool, the CFS firmware files, three Klipper C helpers for the CFS link, the Wi-Fi driver and the Klipper start script. No Klipper Python file changed, and neither did `display-server`, `webcam.py`, or the stock `printer.cfg` and `gcode_macro.cfg`. Everything here works on it after the steps below.
+
+1. **Back up off the printer.** Copy the config folder, the changed files in `/overlay/upper`, `/mnt/UDISK/go2rtc`, the slicer presets and the calibration reports. Record the printer and CFS versions.
+2. **Unplug the chamber heater's AC supply** if it is installed. If `printer.cfg` is replaced, PA0 becomes the stock board fan again, and `START_PRINT` switches it on for the whole print.
+3. **Install the update** from the touchscreen while idle. [Creality update guide](https://www.creality.com/blog/k2-series-cfs-firmware-upgrade-guide)
+4. **Compare the two releases.** Mount the partition the printer no longer boots from read-only, for example `mount -t squashfs -o ro /dev/by-name/rootfsA /tmp/rootA`, and compare it with `/rom`. If the Klipper Python files, `display-server` and `webcam.py` are unchanged, the files here apply as they are.
+5. **Put the config files back** with hash checks: the overlay `gcode_macro.cfg`, `KAMP/` and `chamber_heater_fan_ac.cfg`. Then power-cycle and check that they are still there and Klipper is ready.
+6. **Allow the new release** for the [calibration adapter](K2-STOCK-AUTO-CALIBRATION.md#firmware-check) once its self-tests pass, and power-cycle. The chamber module's early preheat gets its own `allow_firmware` after a print, as in the [chamber guide](K2-DIY-CHAMBER-HEATER.md#installed-heater-on-f021).
+7. **Verify one path at a time.** Check the loaded `START_PRINT` soak schedule and confirm the bed wait and any chamber minimum wait come before `BED_MESH_CALIBRATE`. Check a small off-center adaptive mesh, Orca CFS mapping, the camera, the chamber tile on the touchscreen and one calibration result. Check chamber output and shutoff with its AC supply isolated before a powered test.
 
 The [1.1.8.3 KAMP archive](../K2-Stock-KAMP-F021/overlay-f021-1.1.8.3.tar.gz) pins KAMP-K2 to `ef8fd5d87580e4c43f9f09525d46203aa977ecf7` and checks the original file hashes. It matches the [`overlay`](../K2-Stock-KAMP-F021/overlay) folder, including the startup heating, soak and chamber `M141` and exhaust macros (rebuilt Dec 8, 2026, with [exhaust control from the filament profile](#exhaust-fans)). After editing a file under `overlay`, run `python build_overlay.py` to rebuild the archive and `overlay.sha256`. [`test_overlay.py`](../K2-Stock-KAMP-F021/test_overlay.py) fails while they differ. `sh apply.sh` refuses to run unless the printer is idle with the nozzle, bed and chamber targets at zero. Its clean files are at `/mnt/UDISK/k2-stock-kamp-f021-before-overlay`. On that release, `sh apply.sh revert` from the extracted package restores the whole saved `printer.cfg` and `gcode_macro.cfg`. Back up later edits before using it. [KAMP-K2 update and rollback notes](https://github.com/grant0013/KAMP-K2/blob/ef8fd5d/docs/troubleshooting.md#after-a-creality-firmware-update)
 
@@ -142,7 +154,7 @@ The stock firmware no longer serves an MJPEG stream, so Fluidd cannot show the b
 
    Back up the file first. The verified stock file has SHA-256 `8afaf0491fd587e2f9c13b33a58ae7864afbcf18c0bd667133030b840c6dcb8e`; the patched file has `57e21ded5315f37a7d00369d6d20a33930ee4b59c11a52d4b03b18d85de154fd`. Then restart Moonraker while idle (`/etc/init.d/moonraker restart`). This does not restart Klipper.
 
-go2rtc connects to the camera only while someone is watching. With one viewer, go2rtc and the stock camera service add about 7% of the printer's CPU (27% busy without go2rtc, 34% with one viewer, idle printer) and go2rtc uses about 30 MB of memory. A firmware update may remove `/etc/init.d/go2rtc` and the Moonraker line; `/mnt/UDISK/go2rtc` stays.
+go2rtc connects to the camera only while someone is watching. With one viewer, go2rtc and the stock camera service add about 7% of the printer's CPU (27% busy without go2rtc, 34% with one viewer, idle printer) and go2rtc uses about 30 MB of memory. The 1.1.8.9 update kept `/etc/init.d/go2rtc`, the Moonraker patch and `/mnt/UDISK/go2rtc`, and the camera worked without changes.
 
 ## TODO: Fluidd "docs forbidden" warning
 
