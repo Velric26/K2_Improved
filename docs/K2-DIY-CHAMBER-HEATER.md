@@ -35,10 +35,10 @@ The overlay makes `M141` and `M191` drive the heater, as `M140` and `M190` drive
 | Command | Effect |
 | --- | --- |
 | `M141 S<n>` | Sets the chamber heater target, limited to 0–60 °C, and switches the exhaust off. |
-| `M141 S0` | Turns the heater off and leaves the exhaust as it is, so entering 0 on the screen during a PLA print keeps the chamber vented. `END_PRINT` and cancel switch the exhaust off with `CHAMBER_EXHAUST S=0`. |
+| `M141 S0` | Turns the heater off and leaves the exhaust as it is, so entering 0 on the screen keeps the exhaust speed [set by the filament profile](K2-STOCK-FIRMWARE-KAMP-AUTO-PA.md#exhaust-fans). `END_PRINT` and cancel switch the exhaust off with `CHAMBER_EXHAUST S=0`. |
 | `M191 S<n>` | Same as `M141`, then waits until the chamber reaches `n − 1` °C. |
 | Bare `M141` / `M191` | No action, so the K2 Mod presets' bare `M191` still skips Orca's own wait. |
-| `CHAMBER_EXHAUST S=<n>` | The stock F021 `M141`, which sets the exhaust fan's chamber limit. |
+| `CHAMBER_EXHAUST S=<n>` | The stock F021 `M141`: runs the exhaust at full speed above `n` °C. Prints no longer switch it on. `S=0` turns the exhaust off. |
 
 Creality Print files that send `M141 S35` to keep a PLA chamber cool now heat to 35 °C instead. Orca files are unaffected, because the K2 Mod presets pass the chamber target through `START_PRINT`. Fluidd's **Chamber Heater** control and `SET_HEATER_TEMPERATURE HEATER=chamber_heater TARGET=<temperature>` still work. [Stock macros](../K2-Stock-KAMP-F021/overlay/gcode_macro.cfg)
 

@@ -59,11 +59,23 @@ To undo, copy the saved `shadow` back to `/etc/shadow`. To remove the key, delet
 3. **Reapply the reviewed changes while idle and with the heaters off.** Rebase KAMP on the new stock files and verify adaptive bounds. Reinstall the [calibration adapter](K2-STOCK-AUTO-CALIBRATION.md#install-or-update-the-printer-adapter) and [chamber heater overlay](K2-DIY-CHAMBER-HEATER.md#restore-or-roll-back), and redo the [camera start script and Moonraker line](#camera-in-fluidd). Use the new stock backup for rollback on that release.
 4. **Verify one path at a time.** Check that the changed root password and SSH key still work, and redo [Secure SSH access](#secure-ssh-access) if either was reset. Check the loaded `START_PRINT` soak schedule and confirm the bed wait and any chamber minimum wait come before `BED_MESH_CALIBRATE`. Check a small off-center adaptive mesh, Orca CFS mapping, and one calibration result. Check chamber output and shutoff with its AC supply isolated before a powered test.
 
-The [1.1.8.3 KAMP archive](../K2-Stock-KAMP-F021/overlay-f021-1.1.8.3.tar.gz) pins KAMP-K2 to `ef8fd5d87580e4c43f9f09525d46203aa977ecf7` and checks the original file hashes. It matches the [`overlay`](../K2-Stock-KAMP-F021/overlay) folder, including the startup heating, soak and chamber `M141` macros (rebuilt Dec 4, 2026, with the 8 min PETG soak). After editing a file under `overlay`, run `python build_overlay.py` to rebuild the archive and `overlay.sha256`. [`test_overlay.py`](../K2-Stock-KAMP-F021/test_overlay.py) fails while they differ. `sh apply.sh` refuses to run unless the printer is idle with the nozzle, bed and chamber targets at zero. Its clean files are at `/mnt/UDISK/k2-stock-kamp-f021-before-overlay`. On that release, `sh apply.sh revert` from the extracted package restores the whole saved `printer.cfg` and `gcode_macro.cfg`. Back up later edits before using it. [KAMP-K2 update and rollback notes](https://github.com/grant0013/KAMP-K2/blob/ef8fd5d/docs/troubleshooting.md#after-a-creality-firmware-update)
+The [1.1.8.3 KAMP archive](../K2-Stock-KAMP-F021/overlay-f021-1.1.8.3.tar.gz) pins KAMP-K2 to `ef8fd5d87580e4c43f9f09525d46203aa977ecf7` and checks the original file hashes. It matches the [`overlay`](../K2-Stock-KAMP-F021/overlay) folder, including the startup heating, soak and chamber `M141` and exhaust macros (rebuilt Dec 8, 2026, with [exhaust control from the filament profile](#exhaust-fans)). After editing a file under `overlay`, run `python build_overlay.py` to rebuild the archive and `overlay.sha256`. [`test_overlay.py`](../K2-Stock-KAMP-F021/test_overlay.py) fails while they differ. `sh apply.sh` refuses to run unless the printer is idle with the nozzle, bed and chamber targets at zero. Its clean files are at `/mnt/UDISK/k2-stock-kamp-f021-before-overlay`. On that release, `sh apply.sh revert` from the extracted package restores the whole saved `printer.cfg` and `gcode_macro.cfg`. Back up later edits before using it. [KAMP-K2 update and rollback notes](https://github.com/grant0013/KAMP-K2/blob/ef8fd5d/docs/troubleshooting.md#after-a-creality-firmware-update)
 
-## TODO: gentle exhaust fan for filaments without chamber heating
+## Exhaust fans
 
-Check how the stock firmware runs the rear exhaust fans when the filament does not use chamber heating (PETG, PLA). The fans seem to switch to full speed above one chamber temperature and off below another, but this is not confirmed. Full-speed bursts are not ideal during a print. The goal is a steady low speed that keeps the chamber from overheating without high-speed bursts. Read the stock chamber fan sections and the `START_PRINT` chamber handling first, and log the fan speed against chamber temperature during a PETG print.
+The filament profile controls the two rear exhaust fans. In Orca, open the filament's **Cooling** tab and set **Exhaust fan**:
+
+| Setting | Effect on the K2 |
+| --- | --- |
+| **Activate air filtration** off | The exhaust stays off for the whole print. |
+| **During print** | A steady speed for the whole print. 40% is 40% power, and anything from 1% to 20% runs at 20%, the stock minimum. |
+| **Complete print** | Runs after the print until the nozzle is below 40 °C, then stops. |
+
+On stock firmware this setting does not work. Orca sends it as `M106 P3`, and the stock `M106` macro knows only fans 0–2, so it changes the part cooling fan instead. The stock `START_PRINT` also switches on a thermostat that runs the exhaust at full speed above a 35 °C chamber and stops it below, with a 0.3 °C margin on each side. The overlay sends `M106 P3` to the exhaust and no longer switches the thermostat on. `CHAMBER_EXHAUST S=<n>` still starts it by hand, and the next `M106 P3` or print start ends it.
+
+- **PLA:** nothing vents the chamber unless the profile does. Activate air filtration for PLA, or print with the lid or door open.
+- **Filaments with chamber heating:** leave **During print** at 0%, or the exhaust blows out the heat.
+- **After a power-loss resume** the exhaust is off, because the stock resume data does not include fan 3. Set it on the screen if the print needs it.
 
 ## Camera in Fluidd
 
