@@ -10,6 +10,7 @@
 | Print upload and CFS | Orca uses the **CrealityPrint** host at the printer’s LAN address. The stock service handles CFS slot mapping, cut, load, and unload. The [stock CFS record](K2-stock-CFS-behavior.md) has the popup and motion traces. |
 | Device UI | Orca’s **Device UI** field points to Fluidd on port **4408**. The calibration companion connects to Moonraker on port **7125**. |
 | Orca Auto Calibrations | Official OrcaSlicer with the **K2 Calibration** plugin. The live printer exposes the pressure capture, PA stroke, and servo current commands. [Controls, algorithms, and run comparisons](K2-STOCK-AUTO-CALIBRATION.md) |
+| Hotend PID | Retuned with `PID_CALIBRATE`; the stock values swung the nozzle about ±2 °C while printing. [Values and how to retune](#hotend-pid) |
 | Chamber heater | Stock Klipper controls a separate 50 W heater through `FAN_AC`. The heater check requires **0.10 °C in 240 seconds** while more than **8 °C** below target. [Wiring, controls, test results, and USB expansion](K2-DIY-CHAMBER-HEATER.md) |
 
 KAMP needs Orca’s object definitions before `START_PRINT` so it can size the mesh to the job. The [16×16 config](../K2-Stock-KAMP-F021/printer.16x16.cfg) records the grid settings. The KAMP archive starts at 11×11. After restoring it, verify the live bounds before applying the 16×16 setting. [KAMP-K2 implementation](https://github.com/grant0013/KAMP-K2/blob/ef8fd5d/docs/how-it-works.md)
@@ -76,6 +77,27 @@ On stock firmware this setting does not work. Orca sends it as `M106 P3`, and th
 - **PLA:** nothing vents the chamber unless the profile does. Activate air filtration for PLA, or print with the lid or door open.
 - **Filaments with chamber heating:** leave **During print** at 0%, or the exhaust blows out the heat.
 - **After a power-loss resume** the exhaust is off, because the stock resume data does not include fan 3. Set it on the screen if the print needs it.
+
+## Hotend PID
+
+The stock hotend PID values made the nozzle oscillate. Through a 7.5-hour PLA print at 220 °C, it swung between about 218 and 222 °C on a cycle of roughly 10 seconds, with the heater moving between 3% and 88% power. The print showed small colour changes. `PID_CALIBRATE` gave gentler values, which held the nozzle within ±0.5 °C over 150 seconds at both 220 and 240 °C:
+
+| `[extruder]` | `pid_kp` | `pid_ki` | `pid_kd` |
+| --- | --- | --- | --- |
+| Stock | 30.236 | 3.475 | 65.763 |
+| Tuned Dec 9, 2026 | 24.538 | 2.517 | 59.811 |
+
+PLA (220 °C, part fan 100%, side fan 80%) and PETG (240 °C, part fan 40%) gave the same values within 0.2%, so one set covers both. These values are from one printer. Tune your own, because hotends differ.
+
+Creality's `[extruder]` has two PID sets. `pid_kp`, `pid_ki` and `pid_kd` apply up to `high_temp_value` (280 °C), and `pid_kp_high_temp`, `pid_ki_high_temp` and `pid_kd_high_temp` apply above it. The firmware picks the set each time the nozzle target changes. `PID_CALIBRATE` stores its result in the set that matches its target and uses it straight away. To keep separate values for two temperature ranges, set `high_temp_value` between them.
+
+To retune, start with the printer idle:
+
+1. **Set the fans the filament uses**, for example `M106 S255` and `M106 P2 S204` for 100% part fan and 80% side fan.
+2. **Run `PID_CALIBRATE HEATER=extruder TARGET=220`** with the filament's printing temperature. It takes 2–3 minutes and prints `pid_Kp=… pid_Ki=… pid_Kd=…` in the console. Then set the nozzle target to 0 and the fans off with `M106 S0` and `M106 P2 S0`.
+3. **Copy the three values into `printer.cfg`** under `[extruder]`, after backing it up. Don't use `SAVE_CONFIG`: it restarts Klipper, and on this K2 a restart without a power cycle twice ended in a motor connection error (key798) that only a power cycle cleared. The new values are already active, so no restart is needed.
+
+To check a print, read `klippy.log`. It has a `Stats` line every 3 seconds with `extruder: target=… temp=… pwm=…`. The overlay's `printer.cfg` keeps the stock values, so re-enter yours after running `apply.sh`.
 
 ## Camera in Fluidd
 
