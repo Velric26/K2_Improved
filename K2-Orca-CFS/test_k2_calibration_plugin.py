@@ -1,9 +1,12 @@
 """Offline tests for the Orca plugin's pure functions, with the orca module stubbed out."""
 
+import hashlib
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 orca = types.ModuleType("orca")
 orca.script = types.SimpleNamespace(ScriptPluginCapabilityBase=object)
@@ -168,27 +171,112 @@ class DescribeTest(unittest.TestCase):
         self.assertIn("Flow report: flow.json", text)
 
 
-class HealthTest(unittest.TestCase):
-    def read_slots(self, api):
-        replies = {"/health": {"printer": "192.0.2.118", "supported_nozzles_mm": [.4, .6]},
-                   "/slots": {"slots": [SLOT], "nozzle_mm": .4}}
-        if api is not None:
-            replies["/health"]["api"] = api
+class FakeCompanion:
+    """Stands in for the companion process and its HTTP API."""
+
+    def __init__(self, archive, running=None, starts=True, api=plugin.REQUIRES_API):
+        self.build = hashlib.sha256(archive.read_bytes()).hexdigest()[:12]
+        self.running, self.starts, self.api = running, starts, api
+        self.calls = []
+        self.refuse_attach = 0
+
+    def health(self, **changes):
+        return {"build": self.build, "printer": "192.0.2.118", "api": self.api, "busy": False,
+                "supported_nozzles_mm": [.4, .6], **changes}
+
+    def companion(self, method, endpoint, payload=None, timeout=None):
+        if self.running is None:
+            raise ConnectionRefusedError("refused")
+        if endpoint != "/health":
+            self.calls.append(endpoint)
+        if endpoint == "/shutdown":
+            self.running = None
+        elif endpoint == "/attach" and self.refuse_attach:
+            self.refuse_attach -= 1
+            self.running = None
+            raise RuntimeError("The companion is stopping.")
+        elif endpoint == "/slots":
+            return {"slots": [SLOT], "nozzle_mm": .4}
+        return self.running
+
+    def popen(self, command, env, **options):
+        self.calls.append("start")
+        self.command = command
+        if self.starts:
+            self.running = self.health(printer=env["K2_PRINTER"])
+        return types.SimpleNamespace(poll=lambda: None if self.starts else 1)
+
+
+class CompanionTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.archive = Path(folder.name) / "companion.pyz"
+        self.archive.write_bytes(b"companion")
+
+    def use(self, fake):
+        for target, value in (("COMPANION", self.archive), ("companion", fake.companion)):
+            patcher = patch.object(plugin, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for target, name, value in ((plugin.subprocess, "Popen", fake.popen), (plugin.time, "sleep", lambda s: None)):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return fake
+
+    def test_starts_a_missing_companion_with_the_allowed_command_and_attaches_to_it(self):
+        fake = self.use(FakeCompanion(self.archive))
+        self.assertEqual(plugin.ensure_companion("192.0.2.118")["printer"], "192.0.2.118")
+        self.assertEqual(fake.calls, ["start", "/attach"])
+        self.assertEqual(fake.command, plugin.companion_command())
+
+    def test_reuses_its_own_companion_even_while_it_is_busy(self):
+        fake = self.use(FakeCompanion(self.archive))
+        fake.running = fake.health(busy=True)
+        plugin.ensure_companion("192.0.2.118")
+        self.assertEqual(fake.calls, ["/attach"])
+
+    def test_replaces_an_idle_companion_of_another_version_or_printer(self):
+        for changes in ({"build": "older"}, {"printer": "192.0.2.5"}, {"build": "older", "api": 4}):
+            with self.subTest(changes):
+                fake = self.use(FakeCompanion(self.archive))
+                fake.running = fake.health(**changes)
+                self.assertEqual(plugin.ensure_companion("192.0.2.118")["build"], fake.build)
+                self.assertEqual(fake.calls, ["/shutdown", "start", "/attach"])
+
+    def test_leaves_another_companion_alone_while_it_calibrates(self):
+        fake = self.use(FakeCompanion(self.archive))
+        fake.running = fake.health(build="older", busy=True)
+        with self.assertRaisesRegex(RuntimeError, "still running"):
+            plugin.ensure_companion("192.0.2.118")
+        self.assertEqual(fake.calls, [])
+
+    def test_starts_again_when_the_companion_was_just_closing(self):
+        fake = self.use(FakeCompanion(self.archive))
+        fake.running, fake.refuse_attach = fake.health(), 1
+        plugin.ensure_companion("192.0.2.118")
+        self.assertEqual(fake.calls, ["/attach", "start", "/attach"])
+
+    def test_reports_a_companion_that_does_not_start_match_or_exist(self):
+        self.use(FakeCompanion(self.archive, starts=False))
+        with self.assertRaisesRegex(RuntimeError, "did not start"):
+            plugin.ensure_companion("192.0.2.118")
+        self.use(FakeCompanion(self.archive, api=plugin.REQUIRES_API + 1))
+        with self.assertRaisesRegex(RuntimeError, "do not match"):
+            plugin.ensure_companion("192.0.2.118")
+        self.archive.unlink()
+        with self.assertRaisesRegex(RuntimeError, "missing"):
+            plugin.ensure_companion("192.0.2.118")
+
+    def test_reads_the_spools_through_the_companion(self):
+        self.use(FakeCompanion(self.archive))
         capability = plugin.AutoCalibrations()
         published = []
         capability.publish = lambda **changes: published.append(changes)
-        original = plugin.companion
-        plugin.companion = lambda method, endpoint, payload=None: replies[endpoint]
-        try:
-            capability.read_slots(.4, True)
-        finally:
-            plugin.companion = original
-        return published[-1]
-
-    def test_the_companion_api_must_match_the_plugin(self):
-        self.assertTrue(self.read_slots(plugin.REQUIRES_API)["calibration_supported"])
-        self.assertIn("companion is older", self.read_slots(None)["status"])
-        self.assertIn("older K2 Calibration plugin", self.read_slots(plugin.REQUIRES_API + 1)["status"])
+        capability.read_slots(.4, True, "192.0.2.118")
+        self.assertTrue(published[-1]["calibration_supported"])
+        self.assertEqual(published[-1]["printer"], "192.0.2.118")
 
     def test_plugin_and_companion_declare_the_same_api(self):
         source = Path(__file__).resolve().parents[1] / "K2-Stock-KAMP-F021/stock-pa-adapter/orca_auto_pa.py"

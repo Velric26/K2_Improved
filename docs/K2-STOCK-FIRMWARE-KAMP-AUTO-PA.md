@@ -9,7 +9,7 @@
 | Bed mesh | KAMP-K2 adaptive meshing in `START_PRINT` and a **16×16** full-bed grid over **X/Y 5–255 mm**. The stock purge stays in use. A previous 5×5 mm test job used a 3×3 mesh. |
 | Print upload and CFS | Orca uses the **CrealityPrint** host at the printer’s LAN address. The stock service handles CFS slot mapping, cut, load, and unload. The [stock CFS record](K2-stock-CFS-behavior.md) has the popup and motion traces. |
 | Device UI | Orca’s **Device UI** field points to Fluidd on port **4408**. The calibration companion connects to Moonraker on port **7125**. |
-| Orca Auto Calibrations | Official OrcaSlicer with **K2 Calibration** and the PC companion. The live printer exposes the pressure capture, PA stroke, and servo current commands. [Controls, algorithms, and run comparisons](K2-STOCK-AUTO-CALIBRATION.md) |
+| Orca Auto Calibrations | Official OrcaSlicer with the **K2 Calibration** plugin. The live printer exposes the pressure capture, PA stroke, and servo current commands. [Controls, algorithms, and run comparisons](K2-STOCK-AUTO-CALIBRATION.md) |
 | Chamber heater | Stock Klipper controls a separate 50 W heater through `FAN_AC`. The heater check requires **0.10 °C in 240 seconds** while more than **8 °C** below target. [Wiring, controls, test results, and USB expansion](K2-DIY-CHAMBER-HEATER.md) |
 
 KAMP needs Orca’s object definitions before `START_PRINT` so it can size the mesh to the job. The [16×16 config](../K2-Stock-KAMP-F021/printer.16x16.cfg) records the grid settings. The KAMP archive starts at 11×11. After restoring it, verify the live bounds before applying the 16×16 setting. [KAMP-K2 implementation](https://github.com/grant0013/KAMP-K2/blob/ef8fd5d/docs/how-it-works.md)

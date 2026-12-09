@@ -4,15 +4,19 @@
 # [tool.orcaslicer.plugin]
 # name = "K2 Calibration"
 # description = "Run Auto Max Flow, Auto PA, Auto Adaptive PA, or Max Flow then Auto Adaptive PA on the Creality K2."
-# version = "2.0.0"
+# version = "3.0.0"
 # ///
 
+import hashlib
 import http.client
 import json
 import math
+import os
 import re
+import subprocess
 import threading
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import orca
@@ -20,7 +24,10 @@ import orca
 
 COMPANION_PORT = 8766
 # The companion API this plugin speaks (API_VERSION in orca_auto_pa.py).
-REQUIRES_API = 4
+REQUIRES_API = 5
+# The companion travels with this file. install_plugin.py builds it from the repository's sources.
+COMPANION = Path(__file__).resolve().parent / "companion.pyz"
+COMPANION_START_S = 15
 MODES = {"max_flow": "Auto Max Flow", "pressure_advance": "Auto PA",
          "flow_then_pa": "Max Flow then Auto Adaptive PA", "adaptive_pa": "Auto Adaptive PA"}
 
@@ -74,7 +81,7 @@ PAGE = """<!doctype html>
 </style>
 <main>
   <h1>Auto Calibrations</h1>
-  <p id="printer">Connecting to the K2 companion…</p>
+  <p id="printer">Connecting to the K2…</p>
   <div class="fields">
     <label>Orca filament preset<span class="picker"><span class="swatch" id="preset-color" hidden></span><select id="preset" aria-describedby="preset-note"></select></span></label>
     <label>Spool<span class="picker"><span class="swatch" id="slot-color" hidden></span><select id="slot"></select></span></label>
@@ -174,7 +181,7 @@ PAGE = """<!doctype html>
   window.orca.onMessage(message => {
     const oldPreset = el('preset').value, oldSlot = el('slot').value;
     state = message;
-    const printer = state.printer ? 'Creality K2 · ' + state.printer : 'K2 companion unavailable';
+    const printer = state.printer ? 'Creality K2 · ' + state.printer : 'K2 not connected';
     el('printer').textContent = printer + (state.nozzle ? ' · ' + state.nozzle + ' mm nozzle' : '');
     el('preset').replaceChildren();
     for (const p of state.profiles) {
@@ -214,6 +221,68 @@ def companion(method, endpoint, payload=None, timeout=REQUEST_TIMEOUT_S):
         return value
     finally:
         connection.close()
+
+
+def companion_command():
+    """The exact command Orca is asked to allow: the companion on the Python that comes with Orca."""
+    python = Path(os.__file__).resolve().parents[1] / ("pythonw.exe" if os.name == "nt" else "bin/python3")
+    return [str(python), "-I", str(COMPANION)]
+
+
+def companion_health():
+    try:
+        return companion("GET", "/health", timeout=3)
+    except OSError:
+        return None
+
+
+def wait_for(condition, seconds):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.2)
+    return True
+
+
+def start_companion(printer):
+    """Start the companion on its own, so a calibration still reaches its cleanup if Orca closes or crashes."""
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    settings = {"K2_PRINTER": printer, "K2_COMPANION_PORT": str(COMPANION_PORT)}
+    process = subprocess.Popen(companion_command(), env={**os.environ, **settings}, creationflags=flags,
+                               cwd=os.environ.get("LOCALAPPDATA"))
+    started = wait_for(lambda: process.poll() is not None or companion_health() is not None, COMPANION_START_S)
+    if not started or process.poll() is not None:
+        raise RuntimeError("The K2 companion did not start. Its log is %LOCALAPPDATA%\\K2AutoPA\\helper-errors.log.")
+
+
+def ensure_companion(printer):
+    """The health of this plugin's companion for this printer, started or replaced as needed and tied to this Orca."""
+    if not COMPANION.is_file():
+        raise RuntimeError("companion.pyz is missing next to the plugin. Run Install-K2-Calibration.cmd again.")
+    wanted = hashlib.sha256(COMPANION.read_bytes()).hexdigest()[:12], printer
+    for _ in range(2):  # Again if it was just closing.
+        health = companion_health()
+        if health is not None and (health.get("build"), health.get("printer")) != wanted:
+            if health.get("busy"):
+                raise RuntimeError("Another calibration is still running. Wait for it to finish, then refresh.")
+            companion("POST", "/shutdown")
+            if not wait_for(lambda: companion_health() is None, COMPANION_START_S):
+                raise RuntimeError("The previous K2 companion did not stop.")
+            health = None
+        if health is None:
+            start_companion(printer)
+            health = companion_health()
+        try:
+            companion("POST", "/attach", {"pid": os.getpid()})
+        except (OSError, RuntimeError):
+            wait_for(lambda: companion_health() is None, 5)
+        else:
+            if health and health.get("api") == REQUIRES_API:
+                return health
+            raise RuntimeError("The plugin and its companion do not match. Run Install-K2-Calibration.cmd again, "
+                               "then restart Orca.")
+    raise RuntimeError("The K2 companion is not answering. Refresh to try again.")
 
 
 def scalar(value):
@@ -340,14 +409,19 @@ def filament_retraction(bundle, preset):
             "retraction_speed_mm_s": either("retraction_speed") or 30.}
 
 
+def printer_address(bundle):
+    """The K2's host name or address from the active printer preset's connection settings."""
+    address = str(scalar(bundle.current_printer_preset().config_value("print_host")) or "").strip()
+    host = urlsplit(address if "://" in address else "//" + address).hostname
+    if not host or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", host):
+        raise ValueError("Set the K2's address in the connection settings of the active Orca printer preset.")
+    return host
+
+
 def selected_nozzle(bundle, printer=None):
-    preset = bundle.current_printer_preset()
-    if printer is not None:
-        address = str(preset.config_value("print_host") or "")
-        host = urlsplit(address if "://" in address else "//" + address).hostname
-        if host != printer:
-            raise ValueError(f"Select the Orca printer preset that connects to {printer}.")
-    return float(scalar(preset.config_value("nozzle_diameter")))
+    if printer is not None and printer_address(bundle) != printer:
+        raise ValueError(f"Select the Orca printer preset that connects to {printer}.")
+    return float(scalar(bundle.current_printer_preset().config_value("nozzle_diameter")))
 
 
 def material_warning(profile, slot):
@@ -501,22 +575,15 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
 
     def refresh(self):
         bundle = orca.host.preset_bundle()
-        nozzle = selected_nozzle(bundle)
+        printer, nozzle = printer_address(bundle), selected_nozzle(bundle)
         profiles, default = list_profiles(bundle)
         self.publish(busy=True, profiles=profiles, default_preset=default, nozzle=f"{nozzle:g}",
                      calibration_supported=False, status="Reading the K2 nozzle setting and spools…")
-        self.launch(self.read_slots, nozzle, bool(profiles))
+        self.launch(self.read_slots, nozzle, bool(profiles), printer)
 
-    def read_slots(self, nozzle, has_profiles):
+    def read_slots(self, nozzle, has_profiles, printer):
         try:
-            health = companion("GET", "/health")
-            api = health.get("api", 0)
-            if api < REQUIRES_API:
-                raise RuntimeError("The K2 companion is older than this plugin. "
-                                   "Run Start-K2-AutoPA-Orca.cmd to restart it, then refresh.")
-            if api > REQUIRES_API:
-                raise RuntimeError("Orca has an older K2 Calibration plugin than the companion. "
-                                   "Run Start-K2-AutoPA-Orca.cmd to update it, then restart Orca.")
+            health = ensure_companion(printer)
             sizes = health["supported_nozzles_mm"]
             setup = companion("GET", "/slots")
             reported = setup["nozzle_mm"]
@@ -535,11 +602,6 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
             self.health = health
             self.publish(busy=False, printer=health["printer"], slots=setup["slots"], status=status,
                          calibration_supported=supported)
-        except ConnectionRefusedError:
-            self.health = {}
-            self.publish(busy=False, printer=None, slots=[], calibration_supported=False,
-                         status=("The K2 companion is not running. Start the 'K2 Auto PA Companion' "
-                                 "scheduled task (or run Start-K2-AutoPA-Orca.cmd), then refresh."))
         except (RuntimeError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
             self.health = {}
             self.publish(busy=False, printer=None, slots=[], calibration_supported=False,
@@ -547,7 +609,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
 
     def start(self, mode, name, address):
         if not self.health:
-            raise RuntimeError("Connect the K2 companion and refresh the spools.")
+            raise RuntimeError("Refresh the spools first.")
         slot = next((s for s in self.state["slots"] if s["slot"] == address), None)
         if slot is None:
             raise ValueError("Select a spool.")
@@ -561,6 +623,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
         # Printer retraction, overridden by the filament where it does, for every calibration. It stays out of
         # the profile, which Apply compares against the preset to confirm nothing changed.
         payload.update(filament_retraction(bundle, preset))
+        ensure_companion(self.health["printer"])
         planned = companion("POST", "/plan", payload)
         text = (f"{MODES[mode]} · {profile['name']} · {slot['name']} · {nozzle:g} mm nozzle\n\n"
                 + "Keep the purge chute clear"
@@ -685,7 +748,7 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
                 self.start(message["mode"], message["preset"], message["slot"])
             elif action == "apply" and self.apply_result:
                 self.apply()
-        except (RuntimeError, ValueError, KeyError, TypeError, IndexError) as error:
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError, IndexError, http.client.HTTPException) as error:
             self.publish(status=str(error))
 
     def on_window_close(self):
@@ -705,5 +768,6 @@ class AutoCalibrations(orca.script.ScriptPluginCapabilityBase):
 @orca.plugin
 class K2CalibrationPlugin(orca.base):
     def register_capabilities(self):
-        orca.request_permissions(network=[f"http://127.0.0.1:{COMPANION_PORT}"], threading=True)
+        orca.request_permissions(network=[f"http://127.0.0.1:{COMPANION_PORT}"], threading=True,
+                                 process=[subprocess.list2cmdline(companion_command())])
         orca.register_capability(AutoCalibrations)

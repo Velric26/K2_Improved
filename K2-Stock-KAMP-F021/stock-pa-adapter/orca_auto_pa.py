@@ -1,13 +1,17 @@
-"""Loopback companion for Orca's stock K2 extrusion calibrations: the HTTP API on 127.0.0.1.
+"""Companion of the K2 Calibration plugin: the HTTP API on 127.0.0.1 that runs the calibrations.
 
-The calibrations themselves are in calibrations.py.
+The plugin carries it as companion.pyz and starts it, so it lives as long as Orca does. It is a process of
+its own because a calibration must reach its cleanup even when Orca closes or crashes: it stops only once
+every Orca using it is gone and no calibration runs. The calibrations themselves are in calibrations.py.
 """
 
 import argparse
 import atexit
+import ctypes
 import faulthandler
 import hashlib
 import json
+import os
 import re
 import signal
 import sys
@@ -26,14 +30,16 @@ from run_max_flow import probe_ceiling
 from session import Cancelled
 
 # Raise when the plugin and companion must change together; the plugin requires the same number.
-API_VERSION = 4
+API_VERSION = 5
 MAX_REQUEST_BYTES = 8192
 SLOT_QUERY = ("/printer/objects/query?box&filament_rack&filament_switch_sensor%20filament_sensor"
               "&extruder=nozzle_diameter&k2_stock_pa_capture")
 
 
 def build_id(folder=Path(__file__).resolve().parent):
-    """Hash of the companion code on disk; the launcher restarts a companion whose build differs."""
+    """Hash of the running code: of companion.pyz, which the plugin compares with its own, or of the source folder."""
+    if folder.is_file():
+        return hashlib.sha256(folder.read_bytes()).hexdigest()[:12]
     digest = hashlib.sha256()
     for path in sorted(folder.glob("*.py")):
         if not path.name.startswith("test_"):
@@ -86,9 +92,69 @@ def calibration_setup(host):
     return {"slots": slots, "nozzle_mm": nozzle_mm}
 
 
+def process_check(pid):
+    """A function telling whether that process still runs. Raises ValueError if there is none."""
+    if os.name != "nt":
+        def running():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            return True
+        if not running():
+            raise ValueError(f"No process {pid}.")
+        return running
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    # The open handle keeps meaning this process, even after Windows reuses its number.
+    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        raise ValueError(f"No process {pid}.")
+    return lambda: kernel32.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT
+
+
+class OrcaWatch:
+    """The Orca processes using this companion. It stops once they are all gone and no calibration runs."""
+
+    def __init__(self, stop_if_idle, first_wait=60., gone_wait=3., clock=time.monotonic, check_process=process_check):
+        self.stop_if_idle = stop_if_idle
+        self.gone_wait = gone_wait
+        self.clock = clock
+        self.check_process = check_process
+        self.lock = threading.Lock()
+        self.running = {}
+        self.deadline = clock() + first_wait
+
+    def attach(self, pid):
+        if type(pid) is not int or pid <= 0:
+            raise ValueError("Send Orca's process id.")
+        with self.lock:
+            if pid not in self.running or not self.running[pid]():
+                self.running[pid] = self.check_process(pid)
+            self.deadline = self.clock() + self.gone_wait
+
+    def stopped(self):
+        """Drop closed Orcas; True once the last one has been gone for gone_wait and the server agreed to stop."""
+        with self.lock:
+            self.running = {pid: running for pid, running in self.running.items() if running()}
+            if self.running:
+                self.deadline = self.clock() + self.gone_wait
+                return False
+            return self.clock() >= self.deadline and self.stop_if_idle()
+
+    def follow(self, tick=1.):
+        while not self.stopped():
+            time.sleep(tick)
+
+
 class CalibrationServer(ThreadingHTTPServer):
+    # On Windows this option would let a second companion share the port.
+    allow_reuse_address = os.name != "nt"
+
     def __init__(self, port, host, output):
         super().__init__(("127.0.0.1", port), Handler)
+        self.orcas = OrcaWatch(self.stop_if_idle)
         self.host = host
         self.output = output
         self.lock = threading.Lock()
@@ -161,13 +227,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/shutdown":
             if self.headers.get("Origin"):
-                self.reply(403, {"message": "Only the launcher stops the companion."})
+                self.reply(403, {"message": "Only Orca stops the companion."})
             elif self.server.stop_if_idle():
                 self.reply(200, {"message": "Stopping."})
             else:
                 self.reply(409, {"message": "A calibration is running."})
             return
-        if self.path not in ("/calibrations", "/plan"):
+        if self.path not in ("/attach", "/calibrations", "/plan"):
             self.reply(404, {"message": "Unknown calibration endpoint."})
             return
         if self.headers.get("Origin") or self.headers.get_content_type() != "application/json":
@@ -178,6 +244,13 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= MAX_REQUEST_BYTES:
                 raise ValueError("Invalid calibration request length.")
             payload = json.loads(self.rfile.read(size))
+            if self.path == "/attach":
+                # Orca's process: the companion lives as long as the last one that attached.
+                self.server.orcas.attach(payload.get("pid") if isinstance(payload, dict) else None)
+                if self.server.closing:
+                    raise RuntimeError("The companion is stopping.")
+                self.reply(200, {"message": "Attached."})
+                return
             if self.path == "/plan":
                 # What a request would measure, for Orca to show before the user confirms it.
                 check_request(payload, urlsplit(self.server.host).hostname)
@@ -270,24 +343,55 @@ def log_lifecycle(interval=60, log=lambda text: print(text, file=sys.stderr, flu
     threading.Thread(target=beat, daemon=True).start()
 
 
+def log_to_files(folder):
+    """Send the output to helper.log and helper-errors.log, keeping the previous run's, which explain a crash."""
+    folder.mkdir(parents=True, exist_ok=True)
+    streams = []
+    for name in ("helper", "helper-errors"):
+        log = folder / f"{name}.log"
+        for attempt in range(20):
+            try:
+                if log.exists():
+                    os.replace(log, folder / f"{name}.previous.log")
+                break
+            except PermissionError:  # A companion that is just closing still has it open.
+                time.sleep(.1)
+        streams.append(open(log, "a", encoding="utf-8", buffering=1))
+    sys.stdout, sys.stderr = streams
+
+
+def serve(server):
+    print(f"K2 calibration companion {server.build} for {server.host} on 127.0.0.1:{server.server_port}", flush=True)
+    threading.Thread(target=watch_for_stalls, daemon=True).start()
+    log_lifecycle()
+    server.serve_forever()
+
+
+def run_for_orca():
+    """How companion.pyz runs. Orca allows the plugin one exact command, so the settings come in the environment."""
+    printer = os.environ["K2_PRINTER"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", printer):
+        raise SystemExit("K2_PRINTER must be the printer's host name or IPv4 address.")
+    folder = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "K2AutoPA"
+    reports = folder / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    # Take the port first: a second companion must not touch the first one's logs.
+    with CalibrationServer(int(os.environ["K2_COMPANION_PORT"]), f"http://{printer}:7125", reports) as server:
+        log_to_files(folder)
+        threading.Thread(target=server.orcas.follow, daemon=True).start()
+        serve(server)
+
+
 def main():
+    """Run the companion from the source folder, for development. It then runs until it is stopped."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", help="Moonraker URL for the stock K2.")
+    parser.add_argument("--host", required=True, help="Moonraker URL for the stock K2.")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument("--build", action="store_true", help="Print the build of the code on disk and exit.")
     args = parser.parse_args()
-    if args.build:
-        print(build_id())
-        return
-    if not args.host:
-        parser.error("--host is required")
     args.output.mkdir(parents=True, exist_ok=True)
     with CalibrationServer(args.port, args.host, args.output) as server:
-        print(f"Orca Auto PA listening on 127.0.0.1:{args.port}", flush=True)
-        threading.Thread(target=watch_for_stalls, daemon=True).start()
-        log_lifecycle()
-        server.serve_forever()
+        serve(server)
 
 
 if __name__ == "__main__":

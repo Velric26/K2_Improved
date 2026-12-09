@@ -1,4 +1,7 @@
+import hashlib
 import json
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -9,7 +12,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import orca_auto_pa
-from orca_auto_pa import API_VERSION, CalibrationServer, build_id
+from orca_auto_pa import API_VERSION, CalibrationServer, OrcaWatch, build_id, process_check
 from session import Cancelled
 from test_calibrations import AUTO_PA, PRINTER
 
@@ -24,6 +27,65 @@ class BuildTest(unittest.TestCase):
             self.assertEqual(build_id(folder), first)
             (folder / "calibrations.py").write_text("a = 2")
             self.assertNotEqual(build_id(folder), first)
+
+
+    def test_build_of_the_packaged_companion_is_the_hash_of_its_archive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / "companion.pyz"
+            archive.write_bytes(b"companion")
+            self.assertEqual(build_id(archive), hashlib.sha256(b"companion").hexdigest()[:12])
+
+
+class OrcaWatchTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 0.
+        self.open = {10, 11}
+        self.idle = True
+        self.watch = OrcaWatch(lambda: self.idle, first_wait=60., gone_wait=3., clock=lambda: self.now,
+                               check_process=lambda pid: lambda: pid in self.open)
+
+    def stopped_at(self, now):
+        self.now = now
+        return self.watch.stopped()
+
+    def test_stops_only_after_the_last_orca_closed(self):
+        self.watch.attach(10)
+        self.watch.attach(11)
+        self.assertFalse(self.stopped_at(1000))
+        self.open.remove(10)
+        self.assertFalse(self.stopped_at(2000))
+        self.open.remove(11)
+        self.assertFalse(self.stopped_at(2002))
+        self.assertTrue(self.stopped_at(2003))
+
+    def test_waits_for_a_calibration_to_clean_up(self):
+        self.watch.attach(10)
+        self.open.clear()
+        self.idle = False
+        self.assertFalse(self.stopped_at(5000))
+        self.idle = True
+        self.assertTrue(self.stopped_at(5001))
+
+    def test_an_orca_that_closes_at_once_does_not_leave_it_waiting(self):
+        self.watch.attach(10)
+        self.open.clear()
+        self.assertTrue(self.stopped_at(3))
+
+    def test_stops_if_no_orca_ever_attaches(self):
+        self.assertFalse(self.stopped_at(59))
+        self.assertTrue(self.stopped_at(60))
+
+    def test_follows_a_real_process(self):
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        try:
+            running = process_check(child.pid)
+            self.assertTrue(running())
+        finally:
+            child.communicate(b"\n")
+        self.assertFalse(running())
+        for pid in (None, "10", True, 0, -1):
+            with self.assertRaises(ValueError):
+                self.watch.attach(pid)
 
 
 class StallWatchTest(unittest.TestCase):

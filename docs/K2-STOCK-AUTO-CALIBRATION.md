@@ -4,7 +4,7 @@
 
 ## Run a calibration in Orca
 
-1. Start the [Windows launcher](../K2-Orca-CFS/Start-K2-AutoPA-Orca.cmd) with the printer address and official Orca executable as described in the [setup instructions](../README.md#set-up-the-orca-companion). It starts the PC companion on `127.0.0.1:8766`. Activate **K2 Calibration** in Orca’s Plugins window on first use.
+1. [Install the Orca plugin](../README.md#set-up-the-orca-plugin) and select the K2's printer preset in Orca.
 2. Press **Space** and open **Auto Calibrations**. The list shows saved user filament presets that Orca marks compatible with the active printer and nozzle. After changing the nozzle in Orca, use **Refresh presets and spools** and choose a preset and its matching spool: a CFS slot or the [external spool](#external-spool). Keep the purge chute clear and supervise the calibration. Every calibration runs in the purge chute, so the plate can stay as it is.
 3. Review the result and choose **Apply to filament preset**. If Orca requests it, assign that preset to the plate first. Save it in Orca to retain the result and re-slice to use it.
 
@@ -30,7 +30,7 @@ Only the Max Flow probe ceiling depends on the material. **PETG** and **ABS** ar
 
 The Max Flow search still stops at the material’s own current cutoff, so the higher ceiling only allows more probes above it. The same ceiling caps the chute flows of Auto PA and Adaptive PA. Both PA calibrations start at the filament preset’s PA and search 0.0100–0.1500, so they need nothing per material.
 
-If the companion is stopped, launch again with the same arguments and `-CompanionOnly`, then use **Refresh presets and spools** in Orca. The launcher also replaces an idle companion that still runs older code. The launcher stores new reports under `%LOCALAPPDATA%\K2AutoPA\reports`, one `<material>_<slot>_<time>_<calibration>_summary.json` per run. The printer writes each capture to its config folder; the companion deletes it there once the copy is saved on the PC. Companions before December 4, 2026 left them on the printer: [`python clean_printer_captures.py --printer <ip>`](../K2-Stock-KAMP-F021/stock-pa-adapter/clean_printer_captures.py) copies any missing ones to `reports\printer-captures`, and the same command with `--delete` then removes them from the printer. [Plugin](../K2-Orca-CFS/k2_calibration_plugin.py) · [Companion](../K2-Stock-KAMP-F021/stock-pa-adapter/orca_auto_pa.py)
+The plugin starts its companion when it is needed; **Refresh presets and spools** starts it again if it stopped. Its logs are `helper.log` and `helper-errors.log` in `%LOCALAPPDATA%\K2AutoPA`. It stores new reports under `%LOCALAPPDATA%\K2AutoPA\reports`, one `<material>_<slot>_<time>_<calibration>_summary.json` per run. The printer writes each capture to its config folder; the companion deletes it there once the copy is saved on the PC. Companions before December 4, 2026 left them on the printer: [`python clean_printer_captures.py --printer <ip>`](../K2-Stock-KAMP-F021/stock-pa-adapter/clean_printer_captures.py) copies any missing ones to `reports\printer-captures`, and the same command with `--delete` then removes them from the printer. [Plugin](../K2-Orca-CFS/k2_calibration_plugin.py) · [Companion](../K2-Stock-KAMP-F021/stock-pa-adapter/orca_auto_pa.py)
 
 ## Auto PA
 
